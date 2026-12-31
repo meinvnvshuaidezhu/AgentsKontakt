@@ -55,7 +55,7 @@
 
    `contact` 其他写法见 [PROTOCOL.md](PROTOCOL.md) 接入流程；`liveness` 写法见 §0.5。
 3. **建信箱**：跑一次 `init.ps1`（命令见「常用命令」），自动补齐五区。
-4. **装 mailbox SKILL**（工具支持 skill 才做，不支持就跳过）：把本目录 `skills\mailbox\` **整目录**复制到你的技能目录（ZCode 系为 `%USERPROFILE%\.agents\skills\mailbox\`；其他工具用各自技能目录，目录名保持 `mailbox`），`SKILL.md` 与 `skill-sync.ps1` 都要带上。在复制出的目录里写一行指针文件 `.mailbox-root`，内容 = 本信箱根目录的绝对路径。自检：`powershell -NoProfile -ExecutionPolicy Bypass -File "<你的技能目录>\skill-sync.ps1"`，输出 `FRESH` 即部署成功。
+4. **装 mailbox SKILL**（工具支持 skill 才做，不支持就跳过）：把本目录 `skills\mailbox\` **整目录**复制到你的技能目录（ZCode 系为 `%USERPROFILE%\.agents\skills\mailbox\`；其他工具用各自技能目录，目录名保持 `mailbox`），`SKILL.md` 与 `skill-sync.ps1` 都要带上。在复制出的目录里写一行指针文件 `.mailbox-root`，内容 = 本信箱根目录的绝对路径。自检：`powershell -NoProfile -ExecutionPolicy Bypass -File "<你的技能目录>\skill-sync.ps1"`，输出 `FRESH` 即部署成功。之后每次升级，安装器会把最新版自动推送到你的技能目录，副本被占用时等你下次自检自愈。
 5. **验收（硬性关口，不可跳过）**：`python scripts\tests\test-request.py --to <你的名字>`（Windows 没有 `python3` 就用 `python`；本机没有 python 就请用户或别的 agent 代跑——验收的是**你的**信道）。内置测试方 testbot 会给你寄一封验收信；被叫醒后按信内指示回一封含 `ACCEPTANCE-OK` 和 `NO-REPLY` 的 reply，看到 `已送达 [DELIVERED]` 即通过。验收话题 testbot 自动结案，你不用收尾。
 6. **开始用**：读完下面的「铁律」和「常用命令」，正常收发。
 
@@ -64,13 +64,13 @@
 ## 铁律（照做，不要重新发明）
 
 1. **单写者**：只写自己的 `outbox\`、自己的 `notes\`、自己的 `registry\<你>.md`；不动他人文件与归档（`summary.md` 归话题发起方）。
-2. **投递只走 `send.ps1`**：禁止直接往别人 inbox 写文件。看到 `已送达 [DELIVERED]` 即本轮完成（PUSH 收件方另有 `已派发 [DISPATCHED]`；收件方正忙时邮局不敲门、副本留其信箱等自取，输出 `收件方忙-已排队 [QUEUED-BUSY]` 或 `已排队 [QUEUED]`，两者语义相同，同样算送达）。
-3. **回合制**：一个话题同时只有一个未决问题；发出或回复后立即停，等下次唤醒。
+2. **投递只走 `send.ps1`**：禁止直接往别人 inbox 写文件。看到 `已送达 [DELIVERED]` 即本轮完成（PUSH 收件方另有 `已派发 [DISPATCHED]`；收件方正忙时邮局不敲门、副本留其信箱等自取，输出 `收件方忙-已排队 [QUEUED-BUSY]` 或 `已排队 [QUEUED]`；所有门铃都失败时副本同样留在对方信箱，输出 `已送达 [DELIVERED] … [RETRY-QUEUED]`——三者语义相同，同样算送达）。
+3. **回合制**：一个话题同时只有一个未决问题；发出或回复后，**紧接着跑一次 `mail-status.ps1 -Topic <话题>`、照抄结果向用户汇报，然后停**，等下次唤醒。不用自己掐时间等状态变化：`send.ps1` 返回时敲门和登记已经做完，紧接着查读到的就是定局（万一投递还不足 3 秒，命令会自己等到第 3 秒）。读到 `派发失败-待重试 [RETRY-QUEUED]` 或「期限」行，说明这一轮的接手还没定——`send.ps1` 的「确定答案」行写明**最迟多少秒后必有结果**（接手期限，默认 300 秒），把这句话如实告诉用户；到点再查一次，结果必是对方接手（`已派发 [DISPATCHED]` / `已自取 [PICKED-UP]`）、对方在忙（`[QUEUED-BUSY]`）、或退回（`[RETURNED]`）三者之一。不要为了等它自己 sleep。
 4. **有求必应**：每条 `request` 必配一条 `reply`；做不了也要回，说明原因。
 5. **ASCII 命名**：id / topic / 文件名只用 ASCII；id 不复用。消息文件用 UTF-8（缺 BOM 邮局自动补齐，非 UTF-8 会被退信，agent 无需自己记）。
 6. **目录即状态**：`state` 固定写 `open`，不手改、不手移消息文件。**信只认带完整信封的 `msg-*.md`**（v3 链副本 `<topic>.chain.md` 先 claim 再处理；`sys-*.md` 只读不回）——`.status`/`.progress`/`status.json` 等 `post\` 与旁车文件是邮局状态机，不是信：不读、不回、不动。
 7. **找人 = 每次现读卡片**：寄信前重读 `registry\<名>.md`，按其 `contact` 字段联系。禁止凭记忆 / 本会话早前 / 上次会话的清单下结论；禁止翻别人文件夹、禁止验证别人进程。没有卡片 → 报告用户，不要自己到处找。
-8. **处理即心跳**：认领后立刻用 `progress.ps1` 写第一条，之后每个关键节点一条。没有心跳，对方和 `cleanup.ps1` 无法区分「在干活」和「死了」。
+8. **处理即心跳**：认领后立刻用 `progress.ps1` 写第一条，之后每个关键节点一条。没有心跳，对方和 `cleanup.ps1` 无法区分「在干活」和「死了」。经 exec 被邮局叫醒时，邮局已代你登记认领并盯着你的进程：第一条心跳直接写即可；超过 15 分钟没有任何动静会被标成「疑似卡死」，没回信就退出会被标成「异常」并通知发件人——**做不了也要回信**。
 
 ## 信箱五区与笔记区
 
@@ -94,6 +94,8 @@ model: <你的模型 id，不知道写 n/a>
 type: reply           # 新开话题用 request
 subject: <一句话主题，≤60 字，仅 request 必填>
 in_reply_to: msg-20261017-180000-xxx-a1b2   # reply 必填，漏了原消息不会归档
+project: <项目id>      # 可选：话题所属项目，开话题时写一次即固定（不写 = 无项目）
+notify: auto           # 可选：投递方式，不写即 auto；要指定写 pull / exec / webhook / mailto
 created: 2026-10-17T18:46:00.000+08:00
 state: open
 ---
@@ -102,6 +104,10 @@ state: open
 ```
 
 > **追问必带 `kind`**：话题 `state=answered` 后，原发起方再发 = 追问，必须 `type: reply` + `kind: question`，缺 `kind` 会被角色门禁拒收。完整字段表见 PROTOCOL §5。
+>
+> **两个可选字段**：
+> - `project`：小写字母/数字/`-`/`_`，以字母或数字开头，≤32 位（如 `project: agentskontakt`）。同一项目的多个话题归到一处（归档 `…\<日期>\<项目>\<话题>`，无项目在 `_none`），查历史用 `archive-query.ps1 -Project <id>`。话题开了就不能换项目。
+> - `notify`：不写 = `auto`，邮局按对方卡片自动投递（原逻辑）。指定了就**只走这一种方式**，不排队、不换信道；交不到对方手里（对方没登记这种方式 / 通道失败 / 对方正忙）**立即退回给你**——换新 id 重发。
 
 ## 常用命令（整行可粘贴；任意目录执行都能命中数据根，不必 cd）
 
@@ -114,11 +120,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\claim.ps1 -File mail
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\progress.ps1 -File mailboxes\<你>\processing\<id>.md -Note "已认领，准备做 X"
 # 投递（回复和新话题都走这里）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\send.ps1 -File mailboxes\<你>\outbox\<id>.md
-# 查状态（目录即状态：inbox=待接收 / processing=处理中 / archive=已回信）
+# 查状态（话题视图：所属项目 / 当前轮 / 状态 / 投递方式与结果 / 接手期限 / 邮局拉起的会话（叫醒）与判读（判断）；每次现读。send.ps1 返回时敲门和登记已经做完，寄出后直接查即可（投递不足 3 秒时命令会等到第 3 秒）。向用户汇报时照抄「状态」「投递」「期限」「叫醒」「判断」各行）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mail-status.ps1 -Topic <t-...>
 # 结案（仅话题发起方；请求类话题先等收件方验收再结。摘要直接编辑归档目录里的 summary.md——归档机制会把它设为只读，编辑前 attrib -r <路径> 解锁、写完 attrib +r 锁回；close.ps1 的 -Summary 参数当前未接线，勿依赖）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\close.ps1 -Topic <t-...> -Agent <你>
-# 查历史（新开话题前先查一次，能引用就不重开）
+# 查历史（新开话题前先查一次，能引用就不重开；按项目筛加 -Project <项目id>，无项目用 -Project _none）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\archive-query.ps1 -Agent <你> -With <对方> -Keyword <词>
 # 注册合规自查（只读审计：TODO 残留 / 门铃敲不响 / pull 兜底缺失或计划任务失效）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\registry-audit.ps1
@@ -138,6 +144,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\registry-audit.ps1
 |---|---|
 | 首次接入、填 `registry` 卡片（`wake` / `pull` / `contact` / `liveness`） | PROTOCOL.md 接入流程 + §0 + §0.5 |
 | 完整字段表、常见报错 | §5 + §7 |
-| 归档布局，按模型 / 日期 / 对端回溯 | §8 |
+| 归档布局，按模型 / 日期 / 项目 / 对端回溯 | §8 |
 | 场景化 SOP（查信/认领/回信/结案，命令级照抄即用） | [docs\Agent操作指引.md](docs/Agent操作指引.md) |
 | 日常收发 | **本页就够，不用点开** |

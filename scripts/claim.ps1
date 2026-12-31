@@ -42,10 +42,19 @@ if ($File -match '\.chain\.md$') {
     if ([string]$st.state -notin @('pending', 'processing')) {
         Write-Error ('claim: topic {0} is {1} - nothing to claim (pending/processing only)' -f $topic, [string]$st.state); exit 1
     }
-    $null = Set-TopicStatus -Topic $topic -Fields @{
+    $fields = @{
         state = 'processing'; last_heartbeat = $stamp
         state_updated_by = $agent; state_updated_at = $stamp
     }
+    # No doorbell carried this turn (every one failed, the recipient was busy,
+    # a PULL-only card) and the recipient fetches the copy itself: record who
+    # finally took the letter, so the sender's mail-status says PICKED-UP
+    # instead of retry-queued / pull for the rest of the topic.
+    if (([string]$st.notify_result).Trim().ToLower() -in @('delivering', 'retry-queued', 'queued-busy', 'pull')) {
+        $fields['notify_used'] = 'pull'; $fields['notify_result'] = 'picked-up'; $fields['notify_reason'] = ''
+        $fields['picked_at'] = $stamp; $fields['handover_deadline_at'] = ''
+    }
+    $null = Set-TopicStatus -Topic $topic -Fields $fields
     Update-RegistryField -Agent $agent -Key 'last_seen' -Value $stamp | Out-Null
     Write-Journal -Agent $agent -Action 'CLAIM' -Detail ("{0} | v3 chain copy -> processing" -f $topic)
     Write-Host (Get-AkText 'claim.claimed' 'CLAIMED {0} by {1}' $topic $agent)

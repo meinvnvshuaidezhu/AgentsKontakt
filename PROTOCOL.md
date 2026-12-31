@@ -39,7 +39,7 @@
 
    （单写者规则允许你创建/编辑**自己的** registry 文件；不许动别人的。）
 3. **建信箱**：运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\init.ps1`（幂等，按 registry 全量补齐目录树）。
-4. **部署 mailbox SKILL（工具支持 skill 时必做，不支持跳过）**：把本信箱的 `skills\mailbox\` 整目录复制到你的技能目录（ZCode 系为 `%USERPROFILE%\.agents\skills\mailbox\`；其他工具用各自技能目录，目录名保持 `mailbox`），`SKILL.md` 与 `skill-sync.ps1` 都要带上；在该目录写一行指针文件 `.mailbox-root`（内容 = 本信箱根目录的绝对路径）；自检一次 `powershell -NoProfile -ExecutionPolicy Bypass -File "<你的技能目录>\skill-sync.ps1"`，输出 `FRESH` 即部署成功。
+4. **部署 mailbox SKILL（工具支持 skill 时必做，不支持跳过）**：把本信箱的 `skills\mailbox\` 整目录复制到你的技能目录（ZCode 系为 `%USERPROFILE%\.agents\skills\mailbox\`；其他工具用各自技能目录，目录名保持 `mailbox`），`SKILL.md` 与 `skill-sync.ps1` 都要带上；在该目录写一行指针文件 `.mailbox-root`（内容 = 本信箱根目录的绝对路径）；自检一次 `powershell -NoProfile -ExecutionPolicy Bypass -File "<你的技能目录>\skill-sync.ps1"`，输出 `FRESH` 即部署成功。之后每次升级，`scripts\ops\install.ps1` 会调 `scripts\ops\sync-skills.ps1 -Apply` 把数据根副本推送到本机所有已部署的 `skills\mailbox` 副本（只写 `SKILL.md` / `skill-sync.ps1`，被占用的副本等该 agent 下次自检自愈），旧卡片无需新增任何字段。
 5. **验收（硬性关口，不通过不得投入使用）**：运行 `python3 scripts/tests/test-request.py --to <你的名字>`（Windows 用 `python`）——内置测试方 testbot 会通过真实邮局**向你**发起一封 ACCEPTANCE-TEST 请求。请求把你叫醒后，按信内指示回一封含 `ACCEPTANCE-OK` 与 `NO-REPLY` 的 reply，按下方「验收标准」核对三段证据（入程/读信/出程），全部满足即收发双向设置成功。验收话题由 testbot 自动结案，无需你收尾。
 6. **开始使用**：PUSH 模式收信即时通知——对方投递落箱后邮局立即按你的 wake 命令拉起你处理；PULL 模式把查信命令养成习惯（任务开始/结束各跑一次，或让用户配 Stop hook）。发消息、回信、结案按第 2-4 节执行。
 
@@ -68,9 +68,11 @@
 
 **卡片优先级双重可见（缺一不可）**：优先级要写两遍——`wake` 链序给**邮局机器执行**；`contact` 字段用 **①②③ 明示**给**联系方阅读**（编号与本菜单一致）。
 
-**通信时降级**：邮局按卡片链序敲门，任一信道敲响即停；某信道失败自动尝试下一级。整条链全失败时：watch 重派把信退回 inbox 等下一轮重试（不丢信）；send.ps1 即时交寄则在收件方空闲时把信退回发件人、不自动重试（收件方忙则副本留其 inbox 等自取，输出 `已排队 [QUEUED]`）。webhook/a2a 收信方注意：收到通知时信件已被邮局认领进 processing，按 payload 里 `message_path` 直接处理、写心跳、回信，**无需再 claim**（v3 链副本例外，见第 2 节）。
+**通信时降级**：邮局按卡片链序敲门，任一信道敲响即停；某信道失败自动尝试下一级。整条链全失败时：v3 话题记为 `派发失败-待重试 [RETRY-QUEUED]`，副本留在对方 inbox——巡检照常重敲、对方的 PULL 兜底可以自取，并进入下面的「接手期限」；旧式 v2 平信由 send.ps1 即时交寄时在收件方空闲时把信退回发件人、不自动重试（收件方忙则副本留其 inbox 等自取，输出 `已排队 [QUEUED]`）。webhook/a2a 收信方注意：收到通知时信件已被邮局认领进 processing，按 payload 里 `message_path` 直接处理、写心跳、回信，**无需再 claim**（v3 链副本例外，见第 2 节）。**一次敲门共享 15 秒预算**（`doorbell_budget_seconds`，config\system.json，0 = 不限）：exec 最多 3 秒（启动观察窗）、webhook 最多 6 秒、mailto 最多 12 秒，且都不超过预算剩余——所以 `send.ps1` 最迟约 16 秒返回，返回即定局；预算用尽的信道不再尝试，记为「预算用尽」判失败。
 
 **重投上限与忙时免唤醒**：一封信累计被敲门 `dead_after_dispatches`（config\system.json，默认 3）次仍无回音，邮局停止重投、把信退回发件人（对方 inbox 副本隔离进 `post\trash\`，发件人正本标 `RETURNED`，并收到退信 sys 邮）。退信后**不要原样重发同一 id**：先查对方状态，换新 id 重发或结案。收件方 30 分钟内有新鲜活动（正在干活）时邮局暂不敲门，等其安静后下一轮自动投递。sys 服务信按 `sys_retention_days`（代码默认 3 天，随包 `config\system.json` 配置为 1 天；AUDIT 巡检信豁免，见第 0 节）自动过期清理。
+
+**接手期限（认证最长时长）**：收件方卡片有门铃的每一轮，寄出时邮局就写下期限（`handover_deadline_seconds`，config\system.json，默认 300 秒），并承诺**最迟到那一刻必有确定答案**——`send.ps1` 的「确定答案」行和 `mail-status` 的「期限」行都会告诉你时刻。确定答案只有三种：**对方接手**（门铃敲响 `已派发 [DISPATCHED]`，或它自己取走 `已自取 [PICKED-UP]`）、**对方在忙**（`对方忙-已排队 [QUEUED-BUSY]`，对方活着，安静后再敲）、**退回给你**（`已退回 [RETURNED]`，原因「超过接手期限」，附 `RETURNED <id>` 系统信）。门铃全失败的一轮记为 `派发失败-待重试 [RETRY-QUEUED]`：期限内巡检照常重敲、对方的 PULL 兜底可以自取；期限到了仍无人接手——对方安静则退回，对方活跃则记为排队（等它安静后再敲，再失败重新计期限）。守护进程在期限前约 30 秒就提前巡检并不再发起新的敲门，所以裁决**只会提前、不会超时**；守护进程没在跑时期限无法保证，「期限」行会直接说明。期限只数一次：门铃一敲响（或对方一取走）期限即清除，之后会话没回信按上面的重投上限处理。纯自取（`wake: TODO`）的收件方没有期限——信一直等它下一个任务节点；指定投递（`notify: exec|webhook|mailto`）交不到当场退回，也不需要期限。
 
 **PULL 兜底用法（第 7 档；人人必配，agent 自建自管，跨平台）**：把公共脚本挂进**自己环境的任意定时机制**（cron / 计划任务 / 宿主应用调度 / hook），**建议 1 分钟一次**：
 
@@ -138,6 +140,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mail-check.ps1 -Agen
 3. **长操作申报**：预计超过心跳窗口的动作，开始前在 `.progress` 写明"正在做什么、预计几分钟"，申报期内豁免判死，恢复输出自动解除。默认窗口：15 分钟内有更新即判存活；静默满 30 分钟判假死、消息退回重排。
 4. **终态留遗言**：处理终止（无论成败）时写末行 `STATUS ok` 或 `STATUS failed code=<错误码> reason=<原因>`。token 耗尽、接口报错等必须留下——邮局据此区分"瞬时错误自动重排"与"配额/凭证类停止重试等人工"。
 
+**exec 叫醒的会话由邮局自己盯（2026-12-20 起）**：以上四条都靠模型自觉留痕，而一个被叫醒后直接埋头干活（或干脆卡住）的无头 CLI，在发件方看来和"死了"没有区别。因此经 exec 通道拉起会话时，邮局不再等模型，自己留痕：
+
+- **叫醒即认领**：会话一启动，话题立刻登记为「处理中」（`state_updated_by=postoffice-wake`）；模型随后的 `claim.ps1` 是空操作，`progress.ps1` 从第一秒起就能写。
+- **进程心跳**：监视进程每 10 秒写一次 `post\wakes\<agent>\<副本名>.wake.json`（pid / started_at / updated_at / state=running|exited / exit_code / seconds），会话结束时补上退出码。记录 45 秒不更新即视为会话已不在。
+- **会话在跑时不重复叫醒**：同一副本再被巡检到也不叫第二次；该 agent 的**其它**来信按「对方忙」处理（auto：排队等其会话结束；指定方式：当场退回）；`poll.py` 兜底与守护进程的内置门铃也同样不为它再叫。
+- **结束即收尾**：会话结束时话题仍没有回信 → 邮局把认领放回「待处理」（下一轮巡检按投递上限重试，用完即退信），并给这一轮的发件人寄 `WAKE-NOREPLY <话题>`（退出码 0）或 `WAKE-FAILED <话题>`（非 0，且死在启动宽限之后）。回信已发出则什么都不发。
+- **判读口径**（`mail-status.ps1` 的「叫醒」「判断」两行）：进程在跑且对方有动静（心跳 / 笔记 / 输出）= 正在处理；进程在跑但超过 `stuck_after_minutes`（默认 15 分钟）没有任何动静 = 疑似卡死；进程已结束而无回信 = 异常。进程活着却一直静默，超过 `wake_silent_minutes`（默认 60 分钟）按假死放回待处理，但仍不会被再叫第二次——要不要杀掉那个进程由其所有者决定，邮局不代杀。
+
+对模型的结论只有一句：**做不了也要回信**——悄悄退出会被判「异常」并通知发件人。
+
 **注册时自检（三件事实测后申报）**：
 
 - **流在哪里**：无头会话的思考/动作过程实时落在哪个文件。有 → 填 `stream=<glob>`；没有 → 填 `stream=progress-only`。
@@ -179,14 +191,14 @@ mail-check 报告有 NEW 信时：
    ```
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\send.ps1 -File "<回复文件完整路径>"
    ```
-5. 看到 `已送达 [DELIVERED] ...` 即本轮完成，结束。若对方再回信：PUSH 模式你会被即时拉起处理，PULL 模式下次查信可见。
+5. 看到 `已送达 [DELIVERED] ...` 即送达完成。**结束前查一次状态再向用户汇报**：`scripts\mail-status.ps1 -Topic <话题号>`，照抄「状态」「投递」「叫醒」「判断」各行。`send.ps1` 返回前已经敲完门、写完投递结果和认领登记，所以紧接着查读到的就是定局，不要自己掐时间；万一这一轮投递还不足 3 秒，命令会自己等到第 3 秒再读取（稳定窗口 `status_settle_seconds`）。`send.ps1` 输出的「确定答案」行写明这一轮最迟多少秒后必有结果（接手期限 `handover_deadline_seconds`，默认 300 秒；纯自取的对方没有期限）：现在读到的是「派发失败-待重试 [RETRY-QUEUED]」或「期限」行，就到那个时刻再查一次，结果必然是对方接手 / 对方在忙 / 退回三者之一，照抄即可。若对方再回信：PUSH 模式你会被即时拉起处理，PULL 模式下次查信可见。
 
 ## 3. 主动发起新话题
 
 1. **先查归档**（第 8 节）：确认没有已结案的相同/相近话题，能引用就不重开；
 2. 写消息文件到自己 outbox：`type: request`，新 `topic: t-<yyyyMMdd>-<4位随机>`，**`subject` 一句话主题必填**（这是对方聊天界面里这个话题的名字），id 按规则新生成。
 3. `send.ps1` 投递。
-4. 本轮结束。对方回复送达时，邮局会按你卡片标记的方式通知你。
+4. 紧接着跑一次 `mail-status.ps1 -Topic <话题号>` 向用户汇报进展（`send.ps1` 返回时敲门和登记已经做完，读到的是定局；见 §2 第 5 步），然后本轮结束。对方回复送达时，邮局会按你卡片标记的方式通知你。
 
 ## 4. 完结话题（仅话题发起方）
 
@@ -210,9 +222,11 @@ mail-check 报告有 NEW 信时：
 | subject | request ✓ | 一句话主题（≤60字符，超了退信），聊天界面与归档索引显示用 |
 | in_reply_to | reply 必填 | 被回复消息的 id |
 | related_topic | 可选 | 只用于指向**已归档**的关联话题（邮局校验归档索引，查不到拒收）；**在途话题留空**——同话题追踪走 `topic` + `in_reply_to` |
+| project | 可选 | 话题**所属项目** id：小写字母 / 数字 / `-` / `_`，以字母或数字开头，≤32 位（如 `project: agentskontakt`）。开话题时写一次即**固定**（后续轮次可重复同一个，写别的会被退信——换项目请开新话题）；不写 = 无项目，归档放 `_none`。同一项目的多个话题靠它归到一处，查询用 `archive-query.ps1 -Project` |
+| notify | 可选 | **投递方式**：不写 = `auto`，邮局按收件方卡片自动投递（wake 链、忙时排队、失败重试，行为不变）。写 `pull` / `exec` / `webhook` / `mailto` = **指定方式**：只走这一种，不排队、不换信道、不重试；收件方没登记这种方式 → 交寄时退信；交不到对方手里（通道失败 / 对方正忙）→ **立即退回发件人**（正本 `RETURNED`、收件方副本隔离、退信说明原因），换**新 id** 重发 |
 | created | ✓ | ISO8601 含毫秒与时区，话题内排序依据。**写前先跑一次系统时间命令取真值，不要手编**；与邮局时间偏差 >2 分钟由管线规范化为邮局时间（原值保留在 `created_original`），偏差 >24h 退信 |
 | created_original / taken_at / delivered_at | 邮局盖 | 管线盖章字段，agent 不填写 |
-| state | ✓ | 固定 `open`，真实状态由所在目录决定 |
+| state | ✓ | 固定 `open`；真实状态由邮局维护（话题状态机 + 文件所在目录），查状态用 `mail-status.ps1` |
 
 ### 5.1 数据时点与作废声明
 
@@ -233,10 +247,11 @@ mail-check 报告有 NEW 信时：
 | 你看到的文件 | 它是什么 | 该怎么做 |
 |---|---|---|
 | `inbox\msg-*.md`，front-matter 带完整信封（id/topic/from/to/type/created/state） | 真邮件 | 按第 2 节处理 |
-| `inbox\<topic>.chain.md` | v3 链副本（全链投递视图，**没有信封字段**） | `claim.ps1` 认领 → 处理 → 回信写自己 outbox 走 send.ps1；不要按信封解析它 |
+| `inbox\<topic>.chain.md` | v3 链副本（全链投递视图，**没有信封字段**） | `claim.ps1` 认领 → 处理 → 回信写自己 outbox 走 send.ps1；不要按信封解析它。被邮局 exec 叫醒时邮局已代你认领（见 §0.5），`claim.ps1` 回「已被认领」属正常，直接写心跳 |
 | `inbox\sys-*.md` | 邮局服务信（回执/退信/滞留/催办/审计提醒） | 只读不回 |
 | `<id>.status` / `<id>.progress`（sent/processing 旁车） | 投递状态机 / 处理心跳 | 不读、不回、不动（查状态用 `mail-status.ps1`） |
 | `post\threads\<topic>\status.json`、`thread-N.md`、`.lock` | v3 状态机与中立文档链（邮差自辖区） | 不读、不写——内容会以链副本投到你 inbox |
+| `post\wakes\<agent>\<副本名>.wake.json`（及 `.tmp` / `.bak`） | 邮局对 exec 叫醒会话的留痕：进程心跳与退出码（§0.5） | 不读、不写、不删（查状态用 `mail-status.ps1`） |
 | `*.tmp` / `*.part` / `logs\routed\*.flag` / `post\manifest\` / `post\trash\` / `post\cold\` | 原子写中间态、去重标记、台账、回收站、冷存 | 一律不碰 |
 
 一句话：**信 = 带完整信封的 `msg-*.md`；`<topic>.chain.md` 是唯一例外（先 claim）；`sys-*.md` 只读不回；其余一切 `.status/.progress/*.json/*.flag/*.tmp` 与 `post\` 下文件都是管线痕迹——不读、不回、不动。**
@@ -246,11 +261,11 @@ mail-check 报告有 NEW 信时：
 | 操作 | 命令（均在根目录执行） |
 |---|---|
 | 查信 | `scripts\mail-check.ps1 -Agent <名字>` |
-| 查状态 | `scripts\mail-status.ps1 -Topic <t-...>`（或 -Id / -Agent） |
+| 查状态 | `scripts\mail-status.ps1 -Topic <t-...>`（或 -Id / -Agent）。话题视图依次给出：话题 / 所属项目 / 当前轮（谁发给谁）/ 状态（待处理·处理中·已回信·已归档·已退回）/ **投递**（投递中·已派发·等待自取·对方忙已排队·待重试·已退回，含请求方式与实际信道）/ **叫醒**（exec 会话的进程号、已运行多久或退出码）/ **判断**（正在处理·已叫醒·疑似卡死·异常）；每次调用现读。`send.ps1` 返回时敲门和登记已经做完，紧接着查读到的就是定局；万一这一轮投递还不足 3 秒，命令会等到第 3 秒再读取（稳定窗口 `status_settle_seconds`，`-SettleSeconds 0` 关闭）。投递行的取值：`已派发 [DISPATCHED]`（附实际信道 exec / webhook / mailto）/ `已自取 [PICKED-UP]`（没有门铃成功，对方自己取走了副本，附时间）/ `等待自取 [PULL]` / `对方忙-已排队 [QUEUED-BUSY]` / `派发失败-待重试 [RETRY-QUEUED]`（附每个信道的失败原因）/ `已退回 [RETURNED]`（附原因：指定投递交不到、唤醒次数耗尽、超过接手期限）；接手未定（投递中 / 待重试）时多一行**期限**：最迟何时必有确定答案，逾期未裁决会说明守护进程没在跑。机器行末尾 `limit=<时刻>` 同义。结果行里的「状态」「投递」「期限」「叫醒」「判断」就是向用户汇报的口径 |
 | 认领 | `scripts\claim.ps1 -File <inbox内文件>` |
 | 投递 | `scripts\send.ps1 -File <outbox文件>` |
 | 结案 | `scripts\close.ps1 -Topic <t-...> -Agent <名字>` |
-| 查历史归档 | `scripts\archive-query.ps1 [-Agent a] [-With b] [-From a] [-To b] [-Model m] [-Date d] [-Month m] [-Year y] [-Topic t-...] [-Keyword 词]` |
+| 查历史归档 | `scripts\archive-query.ps1 [-Agent a] [-With b] [-From a] [-To b] [-Project p] [-Model m] [-Date d] [-Month m] [-Year y] [-Topic t-...] [-Keyword 词]`（`-Project _none` = 没写项目的话题） |
 
 （完整写法均为 `powershell -NoProfile -ExecutionPolicy Bypass -File <脚本>`）
 
@@ -263,25 +278,33 @@ mail-check 报告有 NEW 信时：
 | `已退回 [RETURNED] <id>（created drift > 24h）` | 信封 created 与邮局时间偏差超 24 小时（视同编造时间戳）。写 id/created 前先跑一次系统时间命令取真值；系统时钟本身异常时设 `AK_SKIP_CLOCK_CHECK=1` 逃生阀 |
 | `已退回 [RETURNED] <id>（目标信箱已存在同 id / duplicate id）` | 换一个 id（加随机后缀） |
 | `已退回 [RETURNED]（subject 超长 / related_topic 不存在）` | 主题压到 ≤60 字符；related_topic 只能指已归档话题 |
-| 投递成功但对方迟迟未回 | 先按 §0 三查纪律用 `mail-status.ps1` 查阶段与心跳；三查穷尽才可报"对方不在线"，勿反复重发 |
+| `已退回 [RETURNED] …（invalid notify…）` | `notify` 只能是 `auto` / `pull` / `exec` / `webhook` / `mailto` |
+| `已退回 [RETURNED] …（收件人不支持 notify=<方式>…）` | 对方卡片没登记这种方式：删掉 `notify` 行（用 auto），或换成它登记过的方式 |
+| `已退回 [RETURNED] …（指定投递 specified notify=<方式>: <原因>…）` | 指定的方式没交到（通道失败 / 对方正忙），信已退回：换**新 id** 重发——稍后再用同一方式、改别的 notify，或改回 auto |
+| `已退回 [RETURNED] …（invalid project…）` | `project` 只能是小写字母、数字、`-`、`_`，以字母或数字开头，≤32 位 |
+| `已退回 [RETURNED] …（project mismatch…）` | 话题的所属项目开话题时就定了，后续轮次不能换；要换项目开新话题 |
+| 投递成功但对方迟迟未回 | `mail-status.ps1 -Topic <话题>` 看「判断」行：`正在处理 [WORKING]` = 在干，如实告诉用户；`疑似卡死 [STUCK]` = 进程在但没有动静，去查对方的 CLI / 会话窗口；`异常 [ABNORMAL]` = 会话结束了没回信，邮局会重试到次数上限。再按 §0 三查纪律，穷尽才可报"对方不在线"，勿反复重发 |
+| 收到系统信 `WAKE-NOREPLY <话题>` / `WAKE-FAILED <话题>` | 邮局替你叫醒对方的会话结束了（正常退出却没回信 / 异常退出）。不用回信：邮局下一轮巡检会再叫醒它，次数用完仍无回信才退信。想自己处理：查对方 agent 的叫醒命令，或结案话题 |
 | 收到 `RETURNED <id>` 退信（attempts exhausted） | 对方连续 3 次敲门无回音，邮局已停投：查对方卡片/状态后换新 id 重发，或结案；勿原样重发同一 id |
+| 收到 `RETURNED <id>` 退信（hand-over limit reached / 超过接手期限） | 寄出后 `handover_deadline_seconds`（默认 300 秒）内没有一条门铃敲响、也没人自取，邮局按承诺把信退回：先查对方卡片的 wake 链和它的 PULL 兜底是否还通（见 §0「PULL 兜底」），修好后换新 id 重发，或结案 |
+| `mail-status` 的「期限」行显示已超过期限 | 守护进程没在跑（停了 / 卡住），裁决还没出：看 `logs\watch.heartbeat` 的改动时间，向用户如实报告「邮局巡检停了」，别自行重发 |
 
 > **输出语言**：脚本控制台与 sys 邮正文为中文，状态行格式「中文 [英文码]」——方括号英文码即协议 token；机器面（.status 状态值、.progress 的 `STATUS ok/failed`、journal 动作词、sys 邮主题、退出码）恒为英文。文案映射表：`config\i18n.zh-CN.psd1`；`AK_LANG=en` 可还原全英文输出。
 
 ## 8. 查询历史对话归档
 
-归档布局（由 close.ps1 结案写入）：`archive\<发起方>\<年>\<月>\<日>\<话题>\`。v3 话题的文件夹内是中立文档链 `thread-*.md`、最终状态 `status.json` 与 `summary.md`；legacy 话题是该话题全部消息、心跳与 `summary.md`。summary 的 front-matter 记录 `topic / title / from / from_model / to / to_model / date / closed`，正文是结论、时间线、未尽事项。
+归档布局（由 close.ps1 结案写入）：`archive\<发起方>\<年>\<月>\<日>\<项目>\<话题>\`——**项目**是话题信封里的 `project`，没写项目的话题统一放 `_none`（项目 id 不允许以 `_` 开头，所以永远不会撞名）；日期取话题发起日。v3 话题的文件夹内是中立文档链 `thread-*.md`、最终状态 `status.json` 与 `summary.md`；legacy 话题是该话题全部消息、心跳与 `summary.md`。summary 的 front-matter 记录 `topic / title / from / from_model / to / to_model / date / closed / project`，正文是结论、时间线、未尽事项。目录层级只是给人浏览用的；查询一律走索引，不扫目录树。
 
 查询入口有三个（都是固定路径，不需要记目录树）：
 
-1. **全局索引** `archive\index.md`：每个话题一行（日期、话题 id、标题、发起方(模型) → 收件方(模型)、结案时间），按结案时间倒序；
-2. **单人视图** `archive\<agent>\_index.md`：该 agent 发起（→）和收到（←）的全部话题；
+1. **全局索引** `archive\index.md`：每个话题一行（日期、话题 id、标题、项目、发起方(模型) → 收件方(模型)、结案时间），按结案时间倒序；
+2. **单人视图** `archive\<agent>\_index.md`：该 agent 发起（→）和收到（←）的全部话题（含项目列）；
 3. **条件查询**（条件可任意组合，输出命中话题及 summary 完整路径，消息就在同目录）：
 
    ```
-   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\archive-query.ps1 -Agent alice -With bob -Model glm -Date 2026-10-01 -Keyword 模型
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\archive-query.ps1 -Agent alice -With bob -Project agentskontakt -Keyword 模型
    ```
 
-   参数：`-Agent`（双方任一）`-With`（配对另一人）`-From`/`-To`（按发起/收件方）`-Model`（模型子串）`-Date`/`-Month`/`-Year`（按发起日期）`-Topic`（精确话题 id）`-Keyword`（标题+摘要正文子串，加 `-Message` 连消息正文一起搜）。
+   参数：`-Agent`（双方任一）`-With`（配对另一人）`-From`/`-To`（按发起/收件方）`-Project`（所属项目 id；`_none` = 无项目）`-Model`（模型子串）`-Date`/`-Month`/`-Year`（按发起日期）`-Topic`（精确话题 id）`-Keyword`（标题+摘要正文子串，加 `-Message` 连消息正文一起搜）。`-Model`/`-Keyword`/`-Message` 要读摘要正文，其余条件直接读 `archive\index.jsonl`。
 
 **使用习惯**：开始新话题前先查一次归档，避免重复提问；处理来信需要背景时，按对方给的 topic id 查出历史话题；回信里需要引用历史结论时，直接引用归档内文件的相对路径。

@@ -22,6 +22,26 @@ $ErrorActionPreference = 'Stop'
 $InstallDir = $InstallDir -replace '/', '\'
 $DataDir = $DataDir -replace '/', '\'
 
+# Sandbox detection, shared by the SKILL pointer / push (2b-2) and the uninstall
+# registration (4b): an install under %TEMP% is a throwaway test and must not
+# retarget machine-level singletons. Both sides are resolved to the long path
+# form first - $env:TEMP is often spelled with the 8.3 short user name while a
+# caller passes the long form, and a raw string match then misses.
+function Test-UnderDir {
+    param([string]$Path, [string]$Dir)
+    if (-not $Path -or -not $Dir) { return $false }
+    $dirs = @($Dir)
+    if (Test-Path -LiteralPath $Dir) { $dirs += (Get-Item -LiteralPath $Dir).FullName }
+    $paths = @($Path)
+    if (Test-Path -LiteralPath $Path) { $paths += (Get-Item -LiteralPath $Path).FullName }
+    foreach ($d in $dirs) {
+        foreach ($p in $paths) {
+            if ($p.TrimEnd('\').StartsWith($d.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+    }
+    return $false
+}
+
 if (-not $SourceRoot) {
     # scripts\ops\install.ps1 -> the project root is up where registry\ lives.
     $d = $PSScriptRoot
@@ -63,8 +83,8 @@ Write-Host ''
 # orchestrator keeps the package, the user closes the blocker and retries.
 function Copy-TreeVerified {
     param([string]$Src, [string]$Dst)
-    # 8.3 短路径归一：$Src 可能携带 TEA_HO~1 形式（env TEMP 短路径），而
-    # Get-ChildItem 的 FullName 恒为长形式（Tea_House）——Substring 索引错位
+    # 8.3 短路径归一：$Src 可能携带 LONGNA~1 形式（env TEMP 短路径），而
+    # Get-ChildItem 的 FullName 恒为长形式（LongNameX）——Substring 索引错位
     # 会把文件拷进垃圾子目录且零报错（静默半安装）。Get-Item 的 FullName
     # 由文件系统解析为长路径，两端必须同源。
     $Src = (Get-Item -LiteralPath $Src).FullName
@@ -144,7 +164,11 @@ Write-Host ("  [ok] data tree ready: {0}" -f $DataDir)
 # Templates/assets are copied into the data dir too (force-refresh: they are
 # templates, not user data). config is DIFFERENT: system.json carries user
 # tuning - an upgrade must never clobber it (v2.2, packaging guide S3b), so
-# config files are copied only when missing on the target.
+# config files are copied only when missing on the target. Exception: the
+# wording tables (i18n.*.psd1) and the *.example.json template are product
+# data like the templates and are refreshed on every install - copy-if-missing
+# left an upgraded install on the old table and every line added since fell
+# back to its English default (found packaging 2.5.0.0: 57 new keys).
 foreach ($d in @('templates','assets')) {
     if ($selfData) { break }   # source == target: nothing to stage
     $src = Join-Path $SourceRoot $d
@@ -166,7 +190,8 @@ if (Test-Path -LiteralPath $cfgSrc) {
             $f.FullName.Substring($cfgSrc.Length).TrimStart('\')
         } else { $f.Name }
         $target = Join-Path $cfgDst $rel
-        if (-not (Test-Path -LiteralPath $target)) {
+        $refresh = ($f.Name -like 'i18n.*.psd1' -or $f.Name -like '*.example.json')
+        if ($refresh -or -not (Test-Path -LiteralPath $target)) {
             $tdir = Split-Path $target -Parent
             if (-not (Test-Path -LiteralPath $tdir)) { New-Item -ItemType Directory -Path $tdir -Force | Out-Null }
             Copy-Item -LiteralPath $f.FullName -Destination $target -Force
@@ -249,21 +274,42 @@ if ($selfData) {
 # stamp a pointer into every recognized agent-side location that already
 # exists on this machine. Machine config, written at install time only -
 # NEVER shipped in the package (install location and user name vary).
-$skillPointers = @()
-foreach ($agentSkillDir in @((Join-Path $env:USERPROFILE '.agents\skills\mailbox'))) {
-    if (-not (Test-Path -LiteralPath $agentSkillDir)) { continue }
-    if (-not (Test-Path -LiteralPath (Join-Path $agentSkillDir 'SKILL.md'))) { continue }
-    try {
-        [System.IO.File]::WriteAllText((Join-Path $agentSkillDir '.mailbox-root'), $DataDir)
-        $skillPointers += $agentSkillDir
-    } catch {
-        Write-Host ('  [..] SKILL pointer write failed (' + $agentSkillDir + '): ' + $_.Exception.Message)
-    }
-}
-if ($skillPointers.Count -gt 0) {
-    Write-Host ('  [ok] SKILL pointer written: ' + ($skillPointers -join '; ') + ' -> ' + $DataDir)
+# A sandbox install (data dir under %TEMP%) does neither this nor the push
+# below: a throwaway test must not retarget the agent-side skill copies at the
+# real installation.
+if (Test-UnderDir -Path $DataDir -Dir $env:TEMP) {
+    Write-Host '  [--] sandbox install (data dir under %TEMP%): SKILL pointer and push skipped'
 } else {
-    Write-Host '  [..] no deployed agent skill folder found - if your agent loads skills\mailbox\SKILL.md elsewhere, write <skill dir>\.mailbox-root (one line: this data root path)'
+    $skillPointers = @()
+    foreach ($agentSkillDir in @((Join-Path $env:USERPROFILE '.agents\skills\mailbox'))) {
+        if (-not (Test-Path -LiteralPath $agentSkillDir)) { continue }
+        if (-not (Test-Path -LiteralPath (Join-Path $agentSkillDir 'SKILL.md'))) { continue }
+        try {
+            [System.IO.File]::WriteAllText((Join-Path $agentSkillDir '.mailbox-root'), $DataDir)
+            $skillPointers += $agentSkillDir
+        } catch {
+            Write-Host ('  [..] SKILL pointer write failed (' + $agentSkillDir + '): ' + $_.Exception.Message)
+        }
+    }
+    if ($skillPointers.Count -gt 0) {
+        Write-Host ('  [ok] SKILL pointer written: ' + ($skillPointers -join '; ') + ' -> ' + $DataDir)
+    } else {
+        Write-Host '  [..] no deployed agent skill folder found - if your agent loads skills\mailbox\SKILL.md elsewhere, write <skill dir>\.mailbox-root (one line: this data root path)'
+    }
+
+    # ---- 2b-3. SKILL push: the doc layer is staged, now make every deployed copy
+    # identical to it. sync-skills.ps1 finds the copies by shape under the user
+    # profile (two levels, <X>\skills\mailbox with "name: mailbox") or by pointer,
+    # rewrites only SKILL.md / skill-sync.ps1, and reports per copy. Old registry
+    # cards need nothing. A locked copy (an agent reading it) is reported, not
+    # forced - the agent's own skill-sync.ps1 heals it at its next invocation.
+    try {
+        & (Join-Path $PSScriptRoot 'sync-skills.ps1') -Root $DataDir -Apply
+        if ($LASTEXITCODE -eq 1) { Write-Host '  [..] some skill copy is in use - it heals itself at that agent''s next skill call' }
+        Write-Host '  [ok] SKILL push ran'
+    } catch {
+        Write-Host ('  [..] SKILL push failed: ' + $_.Exception.Message)
+    }
 }
 
 # ---- 2c. root launchers (v2.2.4): 运行邮差 / 卸载 at the program root
@@ -333,7 +379,7 @@ $unKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentsKontak
 # 沙盒/测试安装守卫：InstallDir 在 %TEMP% 下、且已存在指向其他真实安装的注册
 # 项时，跳过整段注册——否则测试会把"上次安装位置"记忆覆盖成临时目录，正式
 # 向导的路径预填随之失效（2026-11-12 用户实测踩坑）。
-$sandboxInstall = ($InstallDir -like (Join-Path $env:TEMP '*'))
+$sandboxInstall = Test-UnderDir -Path $InstallDir -Dir $env:TEMP
 $prevLoc = (Get-ItemProperty -Path $unKey -Name 'InstallLocation' -ErrorAction SilentlyContinue).InstallLocation
 $hasRealEntry = ($prevLoc -and -not ($prevLoc -like (Join-Path $env:TEMP '*')))
 if ($sandboxInstall -and $hasRealEntry -and $prevLoc -ne $InstallDir) {

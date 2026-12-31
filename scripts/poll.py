@@ -23,10 +23,39 @@ Pure standard library; runs unchanged on Windows / macOS / Linux.
 """
 
 import argparse
+import json
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+
+
+def handled_by_post_office(root, agent, stem):
+    """True when the post office has already started a session for this copy
+    (exec wake) and is watching it: the topic is 'processing', or the wake
+    record says the session is still running. The poll fallback must not
+    start a second session on the same letter."""
+    if not stem.endswith('.chain'):
+        return False
+    topic = stem[:-len('.chain')]
+    try:
+        status = root / 'post' / 'threads' / topic / 'status.json'
+        if status.is_file():
+            with status.open(encoding='utf-8-sig') as f:
+                if json.load(f).get('state') == 'processing':
+                    return True
+        record = root / 'post' / 'wakes' / agent / (stem + '.wake.json')
+        if record.is_file():
+            with record.open(encoding='utf-8-sig') as f:
+                rec = json.load(f)
+            if rec.get('state') == 'running':
+                beaten = datetime.strptime(str(rec.get('updated_at', '')),
+                                           '%Y-%m-%dT%H:%M:%S%z')
+                if abs((datetime.now().astimezone() - beaten).total_seconds()) < 45:
+                    return True
+    except Exception:
+        return False
+    return False
 
 
 def main():
@@ -41,7 +70,13 @@ def main():
     inbox = root / 'mailboxes' / args.agent / 'inbox'
     if not inbox.is_dir():
         return 0
-    ids = sorted(p.stem for p in inbox.glob('*.md'))
+    # Letters only. Post-office service mail (sys-*.md: receipts, bounces,
+    # stall and audit notices) is informational and never needs a session:
+    # bounces are routed by the post office when they are written, while
+    # waking an agent for its own DELIVERED receipt cost a headless session
+    # per letter it sent.
+    ids = sorted(p.stem for p in inbox.glob('*.md')
+                 if not p.name.startswith('sys-'))
     if not ids:
         return 0
 
@@ -61,6 +96,19 @@ def main():
 
     # journal entry, byte-compatible with the PowerShell post office format
     journal = logs / 'journal.log'
+
+    # A copy whose session the post office started itself (exec wake) is being
+    # handled: ringing the agent for it again would run two sessions on one
+    # letter. It still counts as seen, so it never fires later either.
+    mine = [i for i in new if not handled_by_post_office(root, args.agent, i)]
+    if not mine:
+        line = (datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                + ' | ' + 'POLL'.ljust(9) + '| new mail: ' + ', '.join(new)
+                + ' (session already started by the post office - not notified)\r\n')
+        with journal.open('a', encoding='utf-8', newline='') as f:
+            f.write(line)
+        return 0
+    new = mine
     line = (datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             + ' | ' + 'POLL'.ljust(9) + '| new mail: ' + ', '.join(new) + '\r\n')
     with journal.open('a', encoding='utf-8', newline='') as f:

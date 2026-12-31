@@ -52,6 +52,11 @@ if ($MaxDispatches -lt 0) {
 # work contract (progress heartbeat, reply via send.ps1) is channel-independent.
 # If every channel in the chain fails, the message is moved back to the inbox
 # so the sweep retries (PULL-equivalent; no mail is lost).
+# One attempt shares a wall-clock budget (doorbell_budget_seconds, default 15):
+# exec the 3s launch grace, webhook up to 6s, mailto up to 12s, each never more
+# than the budget has left, so send.ps1 - which waits for the attempt - returns
+# within seconds even when every doorbell hangs. A channel with nothing left is
+# not tried and goes on record as "budget exhausted".
 
 if (-not (Test-Path -LiteralPath $File)) { exit 0 }              # lost race or gone
 $File = (Get-Item -LiteralPath $File).FullName                   # canonical long path
@@ -64,6 +69,163 @@ $reg = $agents | Where-Object { $_.name -eq $agent }
 $wake = ''
 if ($reg) { $wake = [string]$reg.wake }
 
+# Delivery method for THIS letter (envelope notify, validated by send.ps1).
+#   auto (default) - follow the recipient card: wake chain, busy queue, retries.
+#                    Nothing below behaves differently from before.
+#   pull|exec|webhook|mailto - a SPECIFIED method: exactly that one, no queue,
+#                    no other channel, no retry. When the letter cannot be
+#                    handed over that way it goes straight back to the sender
+#                    (Return-SpecifiedLetter), which exits 3 so send.ps1 knows
+#                    not to stamp DELIVERED or queue the copy.
+# Chain copies carry the current turn's method in status.json (their header is
+# always turn 1's envelope); plain letters carry it in their own envelope.
+$fmTop = Read-FrontMatter -Path $File
+$isChainTop = ($File -match '\.chain\.md$')
+$turnFrom = [string]$fmTop['from']; $turnMsg = [string]$fmTop['id']; $turnTopic = [string]$fmTop['topic']
+$mode = ([string]$fmTop['notify']).Trim().ToLower()
+if ($isChainTop) {
+    $mode = 'auto'
+    if (-not $turnTopic) { $turnTopic = ([System.IO.Path]::GetFileNameWithoutExtension($File)) -replace '\.chain$', '' }
+    if ($turnTopic) {
+        $stTop = Get-TopicStatus -Topic $turnTopic
+        if ($stTop) {
+            $mode = ([string]$stTop.notify).Trim().ToLower()
+            if ([string]$stTop.notify_from) { $turnFrom = [string]$stTop.notify_from }
+            if ([string]$stTop.notify_msg) { $turnMsg = [string]$stTop.notify_msg }
+        }
+    }
+}
+if (-not $mode) { $mode = 'auto' }
+
+# Post-office service mail (receipts, bounces, stall reports: sys-* from
+# postmaster) is not a turn of its topic. Routing it must never touch the
+# turn's dispatch record: the bounce of a returned letter used to land here,
+# hit the sender's own PULL branch and overwrite 'returned' with 'pull'.
+$isService = ((Split-Path $File -Leaf) -like 'sys-*') -or ($turnFrom -eq 'postmaster')
+
+# A chain copy in the inbox of the agent who sent the current turn is that
+# agent's own (stale) view, not a delivery - it lingers there until the topic
+# is archived and every sweep re-routes it. It must never write the turn's
+# dispatch record (auto: unchanged routing, record only) and with a specified
+# method it is not a hand-over at all: treated as one it would ring the
+# sender's own doorbell or, while they are busy, "return" a letter that is on
+# its way to the peer.
+$isSelfView = ($isChainTop -and $turnFrom -and ($turnFrom -eq $agent))
+
+function Set-TurnDispatch {
+    # Record how the current turn was handed over, for mail-status. Only v3
+    # topics have a status.json; never create one here for a plain letter.
+    # Set-TopicStatus is an unlocked read-modify-write and the recipient's
+    # claim/heartbeat writers race it, so make sure these fields landed.
+    param([hashtable]$Fields)
+    if ($isService -or $isSelfView -or -not $turnTopic) { return }
+    if (-not (Test-Path -LiteralPath (Get-StatusPath -Topic $turnTopic))) { return }
+    for ($i = 0; $i -lt 3; $i++) {
+        try {
+            $null = Set-TopicStatus -Topic $turnTopic -Fields $Fields
+            $back = Get-TopicStatus -Topic $turnTopic
+            if (-not $back) { return }
+            $okW = $true
+            foreach ($k in $Fields.Keys) {
+                if (($Fields[$k] -is [string]) -and ([string]$back.$k -ne [string]$Fields[$k])) { $okW = $false }
+            }
+            if ($okW) { return }
+        } catch { return }
+        Start-Sleep -Milliseconds 60
+    }
+}
+
+function Return-SpecifiedLetter {
+    # A specified method could not hand the letter over (recipient busy, channel
+    # failed). No queue, no retry, no other channel: the recipient copy is
+    # quarantined so no later PULL pickup acts on a letter the sender already
+    # got back, the sender's master is stamped RETURNED, and a bounce says why.
+    # The quarantine move is the mutex - a racing router that lost finds the
+    # copy gone and stops. Always exits 3 (send.ps1: no DELIVERED, no queue).
+    param([string]$Reason)
+    $stampR = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
+    $midR = $turnMsg
+    if (-not $midR) { $midR = [System.IO.Path]::GetFileNameWithoutExtension($File) }
+    $target = $File
+    if ($claimed -and (Test-Path -LiteralPath $claimed)) { $target = $claimed }   # plain letters are claimed before dispatch
+    $trashR = Join-Path $script:DirPost 'trash'
+    if (Test-Path -LiteralPath $target) {
+        try { Move-AtomicUnique -File $target -DestDir $trashR | Out-Null } catch { }
+    }
+    if (Test-Path -LiteralPath $target) {
+        # lost the race to another router, or the copy is locked: nothing to undo
+        Write-SystemLog ('route: specified-method return could not quarantine ' + $target + ' - left for the next round')
+        exit 3
+    }
+    $sideR = [System.IO.Path]::ChangeExtension($target, '.progress')
+    if (Test-Path -LiteralPath $sideR) { try { Move-AtomicUnique -File $sideR -DestDir $trashR | Out-Null } catch { } }
+    $copiesR = @{}
+    if (Test-Path -LiteralPath (Get-StatusPath -Topic $turnTopic)) {
+        $stR = Get-TopicStatus -Topic $turnTopic
+        if ($stR -and $stR.copies) { foreach ($p in $stR.copies.PSObject.Properties) { $copiesR[$p.Name] = $p.Value } }
+    }
+    $eR = @{}
+    if ($copiesR[$agent]) { foreach ($q in $copiesR[$agent].PSObject.Properties) { $eR[$q.Name] = $q.Value } }
+    $eR['cleared_at'] = $stampR
+    $copiesR[$agent] = $eR
+    Set-TurnDispatch @{ notify_used = $mode; notify_result = 'returned'; notify_reason = $Reason; copies = $copiesR }
+    if ($turnFrom) {
+        $masterR = Join-Path (Join-Path (Join-Path $script:DirMailboxes $turnFrom) 'sent') ($midR + '.md')
+        if (Test-Path -LiteralPath $masterR) {
+            Set-MailStatus -MessagePath $masterR -Status 'RETURNED' -Reason ('specified notify=' + $mode + ': ' + $Reason) -Topic $turnTopic | Out-Null
+        }
+        Write-Journal -Agent $turnFrom -Action 'RETURN' -Detail ($midR + ' | specified notify=' + $mode + ': ' + $Reason)
+        $bodyR = (Get-AkLines 'route.specified-return.body' 'The post office could not hand your mail over the way you specified (envelope notify), so it came straight back - no other channel was tried and nothing is queued.' '' 'id: {0}' 'recipient: {1}' 'notify: {2}' 'reason: {3}' '' 'The recipient copy was quarantined; your master in sent is stamped RETURNED. Resend with a new message id - the same method later, another notify, or auto.' |
+            ForEach-Object { $_ -f $midR, $agent, $mode, $Reason }) -join "`r`n"
+        try {
+            $bounceR = Write-SystemMail -To $turnFrom -Topic $turnTopic -Subject ('RETURNED ' + $midR) -Body $bodyR -InReplyTo $midR
+            $null = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'route.ps1') -File $bounceR -Root $Root 2>&1
+        } catch { Write-SystemLog ('route: specified-method bounce failed for ' + $midR + ' :: ' + $_.Exception.Message) }
+    }
+    Write-Journal -Agent $agent -Action 'WARN' -Detail ($midR + ' | specified notify=' + $mode + ' could not hand over (' + $Reason + ') - returned to ' + $turnFrom)
+    Write-SystemLog ('route: ' + $midR + ' returned to ' + $turnFrom + ' - specified notify=' + $mode + ': ' + $Reason)
+    Write-Host (Get-AkText 'route.returned-specified' 'RETURNED {0} (specified notify={1}: {2})' $midR $mode $Reason)
+    exit 3
+}
+
+function Invoke-WakeClaim {
+    # A session has really been started for this copy. Record the topic as
+    # being worked on NOW rather than waiting for the woken model to run
+    # claim.ps1 itself: it often starts reading files instead, and until it
+    # claimed, the sender saw "pending" with no way to tell a working CLI
+    # from a hung one. The model's own claim.ps1 afterwards changes nothing
+    # (processing is an allowed state) and progress.ps1 works from here on.
+    # Only a pending question is claimed - an answered topic stays answered
+    # (the ball is with the initiator even while they read the answer), and
+    # the sender's own lingering copy is never a hand-over.
+    if (-not $turnTopic -or $isSelfView) { return }
+    $stW = Get-TopicStatus -Topic $turnTopic
+    if (-not $stW -or [string]$stW.state -ne 'pending') { return }
+    $stampW = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
+    $null = Set-TopicStatus -Topic $turnTopic -Fields @{
+        state = 'processing'; last_heartbeat = $stampW
+        state_updated_by = 'postoffice-wake'; state_updated_at = $stampW
+        wake_at = $stampW; wake_channel = 'exec'
+    }
+    Write-Journal -Agent $agent -Action 'CLAIM' -Detail ($mid + ' | claimed by the post office: session started on exec wake')
+}
+
+if ($isSelfView -and $mode -ne 'auto') { exit 0 }
+
+if (-not $NoDispatch -and $mode -eq 'pull') {
+    # Specified PULL: inbox only, whatever the card says. The doorbell hook (if
+    # any) and the recipient's own poll take it from here - no wake from us.
+    $midP = $turnMsg
+    if (-not $midP) { $midP = [System.IO.Path]::GetFileNameWithoutExtension($File) }
+    if (-not (Test-RouteFlag -MessageId ($midP + '.pull'))) {
+        Set-RouteFlag -MessageId ($midP + '.pull')
+        Write-Journal -Agent $agent -Action 'WARN' -Detail ('specified notify=pull: message ' + $midP + ' left in inbox, no wake')
+    }
+    Set-TurnDispatch @{ notify_used = 'pull'; notify_result = 'pull'; notify_reason = '' }
+    Write-Host (Get-AkText 'route.pull-specified' 'QUEUED-PULL {0} (specified notify=pull; left in inbox, no wake)' $midP)
+    exit 0
+}
+
 if ([string]::IsNullOrWhiteSpace($wake) -or $wake -match 'TODO') {
     # PULL mode: leave the message in the inbox so the agent can pick it up
     # itself (mail-check). Warn only once per message via a flag file.
@@ -75,12 +237,20 @@ if ([string]::IsNullOrWhiteSpace($wake) -or $wake -match 'TODO') {
         Write-Journal -Agent $agent -Action 'WARN' -Detail ('no wake command (PULL mode); message ' + $mid0 + ' waits in inbox for mail-check pickup')
         Write-SystemLog ('PULL-mode arrival for ' + $agent + ': ' + $mid0)
     }
+    Set-TurnDispatch @{ notify_used = 'pull'; notify_result = 'pull'; notify_reason = '' }
     exit 0
 }
 
 # Parse the priority chain: "exec <cmd> | webhook <url> | mailto <addr>".
 # Bare items without a known prefix are exec (backward compatibility).
 $chain = @(($wake -split '\|') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($mode -in @('exec','webhook','mailto')) {
+    # Specified channel: ring that one only. send.ps1 already refused letters
+    # whose recipient lacks it; an empty chain here just fails and returns.
+    $chain = @($chain | Where-Object { $_ -notmatch 'TODO' } | Where-Object {
+        ($_ -match ('^' + $mode + '\s+')) -or ($mode -eq 'exec' -and $_ -notmatch '^(exec|webhook|mailto|a2a|mqtt|im)(\s|$)')
+    })
+}
 
 $inboxDir = Split-Path $File -Parent
 # Chain copies (v3, <topic>.chain.md) are overwrite-style inbox views: they
@@ -112,8 +282,19 @@ if (-not $NoDispatch) {
     # hit the exhaustion bound two rounds early. The per-message lock file is
     # taken with an atomic CreateNew (losers exit 0); it self-expires in 15s
     # so a crashed router can never wedge the letter.
+    # 2026-12-20 arrival-keyed: the key used to be the chain file NAME, which
+    # one topic shares across its turns and even across the two inboxes (both
+    # copies are <topic>.chain.md). A follow-up turn sent within 15s of the
+    # previous turn's dispatch found a "fresh" lock, exited silently and waited
+    # for the next sweep (up to 120s) for its doorbell - status stayed
+    # "delivering" all the while. Every turn rewrites the copy, so its write
+    # time identifies the arrival: a new turn gets its own lock, concurrent
+    # routers of the same arrival still compute the same key. cleanup.ps1
+    # prunes locks older than a day.
     if ($isChain) {
-        $chainLock = Join-Path $script:DirRouted ([System.IO.Path]::GetFileNameWithoutExtension($File) + '.chainlock')
+        $arrivalTicks = ''
+        try { $arrivalTicks = (Get-Item -LiteralPath $File -ErrorAction Stop).LastWriteTimeUtc.Ticks.ToString() } catch { }
+        $chainLock = Join-Path $script:DirRouted ([System.IO.Path]::GetFileNameWithoutExtension($File) + $(if ($arrivalTicks) { '.' + $arrivalTicks }) + '.chainlock')
         while ($true) {
             try { $lkFs = [System.IO.File]::Open($chainLock, 'CreateNew', 'ReadWrite', 'None'); $lkFs.Close(); break }
             catch {
@@ -122,6 +303,35 @@ if (-not $NoDispatch) {
                 if ($lkFi -and $lkFi.LastWriteTime -gt (Get-Date).AddSeconds(-15)) { exit 0 }   # concurrent router owns this dispatch
                 try { Remove-Item -LiteralPath $chainLock -Force -ErrorAction Stop } catch { exit 0 }   # lost the stale-lock takeover race
             }
+        }
+    }
+    if ($isChain -and (Test-WakeRunning -Agent $agent -FileBase ([System.IO.Path]::GetFileNameWithoutExtension($File)))) {
+        # The session woken for this copy is still running (its watcher beats
+        # every 10s). Before this check a long session that had not claimed
+        # yet, or was quiet between heartbeats, looked idle to the next sweep
+        # and was woken AGAIN - a second session on the same letter. The copy
+        # stays where it is; the sweep re-routes once the session has ended.
+        $midW = [System.IO.Path]::GetFileNameWithoutExtension($File)
+        $wrec = Get-WakeRecord -Agent $agent -FileBase $midW
+        $flagW = $midW + '.waking.' + [string]$wrec.pid
+        if (-not (Test-RouteFlag -MessageId $flagW)) {
+            Set-RouteFlag -MessageId $flagW
+            Write-Journal -Agent $agent -Action 'WARN' -Detail ($midW + ' | previous wake still running (pid ' + [string]$wrec.pid + ', since ' + [string]$wrec.started_at + ') - not woken again')
+        }
+        exit 0
+    }
+    # A session the post office started for ANOTHER copy of this agent is
+    # still running: the agent is mid-session. Same meaning as fresh
+    # processing/notes activity, but read from the post office's own record,
+    # so it also holds while the woken model has not written a line yet.
+    $peerWake = Test-AgentWakeRunning -Agent $agent
+    if ($mode -ne 'auto') {
+        # Specified channel: a busy recipient is a failed hand-over, not a queue.
+        if (Test-AgentBusy -AgentDir (Split-Path $inboxDir -Parent) -FreshMinutes $BusyMinutes -LogDir (Join-Path $script:DirLogs $agent)) {
+            Return-SpecifiedLetter ('recipient busy (fresh activity within ' + $BusyMinutes + ' min); specified methods do not queue')
+        }
+        if ($peerWake) {
+            Return-SpecifiedLetter 'recipient busy (a session the post office started for it is still running); specified methods do not queue'
         }
     }
     $side0 = [System.IO.Path]::ChangeExtension($File, '.progress')
@@ -133,12 +343,34 @@ if (-not $NoDispatch) {
             }
         } catch {}
     }
-    if ($MaxDispatches -gt 0 -and $attempts -ge $MaxDispatches) {
+    # Certified hand-over limit (common.ps1). A turn that is still indefinite
+    # inside the lead is not rung again - a slow doorbell could overrun the
+    # limit - it gets its verdict now: back to the sender below when the
+    # recipient is quiet. An active recipient is no dead letter: the flag stays
+    # off and the busy guard further down records QUEUED-BUSY instead. The
+    # first pass (attempts = 0) always rings.
+    $exhausted = ($MaxDispatches -gt 0 -and $attempts -ge $MaxDispatches)
+    $limitDue = $false
+    if ($isChain -and $stTop -and -not $isService -and -not $isSelfView -and $attempts -ge 1) {
+        try { $limitDue = [bool](Get-HandoverLimitInfo -St $stTop).Due } catch { $limitDue = $false }
+    }
+    $active0 = $false
+    if ($exhausted -or $limitDue) {
+        $active0 = ($peerWake -or (Test-AgentBusy -AgentDir (Split-Path $inboxDir -Parent) -FreshMinutes $BusyMinutes -LogDir (Join-Path $script:DirLogs $agent)))
+    }
+    $limitHit = $false; $limitS = 0
+    if ($limitDue -and -not $active0) { $limitHit = $true; $limitS = Get-HandoverLimitSeconds }
+    if ($exhausted -or $limitHit) {
+        # the CURRENT turn's sender / mail / topic: a chain copy's header is
+        # always turn 1's envelope, status.json knows the turn
         $fm0 = Read-FrontMatter -Path $File
-        $mid0 = [string]$fm0['id']
+        $mid0 = $turnMsg;   if (-not $mid0)   { $mid0 = [string]$fm0['id'] }
         if (-not $mid0) { $mid0 = [System.IO.Path]::GetFileNameWithoutExtension($File) }
-        $from0 = [string]$fm0['from']
-        $topic0 = [string]$fm0['topic']
+        $from0 = $turnFrom; if (-not $from0) { $from0 = [string]$fm0['from'] }
+        $topic0 = $turnTopic; if (-not $topic0) { $topic0 = [string]$fm0['topic'] }
+        $why0 = if ($exhausted) { 'dispatch attempts exhausted (' + $attempts + ' wakes, no answer)' }
+                elseif ([string]$stTop.wake_at) { 'hand-over limit reached (' + $limitS + 's): a woken session dropped the letter and no doorbell answered again' }
+                else { 'hand-over limit reached (' + $limitS + 's): no doorbell answered and nobody took the letter' }
         # ---- A5 (pdup core fix, t-20261107-pdup; workbuddy放行条件 1/2) ----
         # Journal REPLIED reconciliation BEFORE condemning. send.ps1 stamps
         #   REPLIED | <original id> <- <reply id>
@@ -188,7 +420,7 @@ if (-not $NoDispatch) {
         # live stream mirror, and the recipient copy was deleted out from under
         # the working session. A fresh-activity recipient defers the return;
         # the sweep retries, and only a quiet recipient is actually returned.
-        if (Test-AgentBusy -AgentDir (Split-Path $inboxDir -Parent) -FreshMinutes $BusyMinutes -LogDir (Join-Path $script:DirLogs $agent)) {
+        if ($active0) {
             Write-Journal -Agent $agent -Action 'WARN' -Detail ($mid0 + ' | attempts exhausted (' + $attempts + ') but recipient active - return deferred')
             Write-Host (Get-AkText 'route.exhausted-busy' 'DEFERRED {0} - attempts exhausted but recipient active, return deferred' $mid0)
             exit 0
@@ -233,13 +465,29 @@ if (-not $NoDispatch) {
             Write-SystemLog ('route: sys mail dropped after ' + $attempts + ' dispatch attempts: ' + $mid0)
             Write-Journal -Agent $agent -Action 'WARN' -Detail ('sys mail ' + $mid0 + ' dropped after ' + $attempts + ' dispatch attempts')
         } elseif ($from0 -and $topic0) {
-            $reason0 = ('dispatch attempts exhausted (' + $attempts + ' wakes, no answer)')
+            $reason0 = $why0
+            # the definite answer for mail-status: this turn is back with its
+            # sender, nothing waits in the recipient's inbox any more
+            if (Test-Path -LiteralPath (Get-StatusPath -Topic $turnTopic)) {
+                $copiesL = @{}
+                $stL = Get-TopicStatus -Topic $turnTopic
+                if ($stL -and $stL.copies) { foreach ($p in ($stL.copies.PSObject.Properties)) { $copiesL[$p.Name] = $p.Value } }
+                $eL = @{}; if ($copiesL[$agent]) { foreach ($q in ($copiesL[$agent].PSObject.Properties)) { $eL[$q.Name] = $q.Value } }
+                $eL['cleared_at'] = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
+                $copiesL[$agent] = $eL
+                Set-TurnDispatch @{ notify_used = ''; notify_result = 'returned'; notify_reason = $why0; handover_deadline_at = ''; copies = $copiesL }
+            }
             $master0 = Join-Path (Join-Path (Join-Path $script:DirMailboxes $from0) 'sent') ($mid0 + '.md')
             if (Test-Path -LiteralPath $master0) {
                 Set-MailStatus -MessagePath $master0 -Status 'RETURNED' -Reason $reason0 | Out-Null
             }
-            $body0 = (Get-AkLines 'route.deadletter.body' 'The post office stopped re-dispatching this mail after {0} wake attempts with no answer.' '' 'id: {1}' 'recipient: {2}' 'topic: {3}' '' 'The recipient copy was removed; your master stays in sent (status RETURNED). Options: nudge the recipient, resend as a NEW message id, or close the topic.' |
-                ForEach-Object { $_ -f $attempts, $mid0, $agent, $topic0 }) -join "`r`n"
+            if ($limitHit) {
+                $body0 = (Get-AkLines 'route.deadletter.body.limit' 'The post office could not hand this mail over within the certified limit ({0}s).' '' 'id: {1}' 'recipient: {2}' 'topic: {3}' '' 'No registered doorbell answered and nobody fetched the letter in time. The recipient copy was removed; your master stays in sent (status RETURNED). Options: check the recipient''s wake chain, nudge the recipient, resend as a NEW message id, or close the topic.' |
+                    ForEach-Object { $_ -f $limitS, $mid0, $agent, $topic0 }) -join "`r`n"
+            } else {
+                $body0 = (Get-AkLines 'route.deadletter.body' 'The post office stopped re-dispatching this mail after {0} wake attempts with no answer.' '' 'id: {1}' 'recipient: {2}' 'topic: {3}' '' 'The recipient copy was removed; your master stays in sent (status RETURNED). Options: nudge the recipient, resend as a NEW message id, or close the topic.' |
+                    ForEach-Object { $_ -f $attempts, $mid0, $agent, $topic0 }) -join "`r`n"
+            }
             $bounce0 = Write-SystemMail -To $from0 -Topic $topic0 -Subject ('RETURNED ' + $mid0) -Body $body0 -InReplyTo $mid0
             $null = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'route.ps1') -File $bounce0 -Root $Root 2>&1
             Write-Journal -Agent $agent -Action 'WARN' -Detail ($mid0 + ' | returned to ' + $from0 + ': ' + $reason0)
@@ -247,19 +495,21 @@ if (-not $NoDispatch) {
         } else {
             Write-Journal -Agent $agent -Action 'WARN' -Detail ($mid0 + ' | dropped: attempts exhausted and envelope lacks from/topic')
         }
-        Write-Host (Get-AkText 'route.returned-exhausted' 'RETURNED {0} - attempts exhausted ({1})' $mid0 $attempts)
+        if ($limitHit) { Write-Host (Get-AkText 'route.returned-limit' 'RETURNED {0} - hand-over limit reached ({1}s)' $mid0 $limitS) }
+        else { Write-Host (Get-AkText 'route.returned-exhausted' 'RETURNED {0} - attempts exhausted ({1})' $mid0 $attempts) }
         exit 0
     }
-    if (Test-AgentBusy -AgentDir (Split-Path $inboxDir -Parent) -FreshMinutes $BusyMinutes -LogDir (Join-Path $script:DirLogs $agent)) {
+    if ($peerWake -or (Test-AgentBusy -AgentDir (Split-Path $inboxDir -Parent) -FreshMinutes $BusyMinutes -LogDir (Join-Path $script:DirLogs $agent))) {
         $fm0 = Read-FrontMatter -Path $File
         $mid0 = [string]$fm0['id']
         if (-not $mid0) { $mid0 = [System.IO.Path]::GetFileNameWithoutExtension($File) }
         if (-not (Test-RouteFlag ($mid0 + '.busy'))) {
             Set-RouteFlag ($mid0 + '.busy')
-            Write-Journal -Agent $agent -Action 'WARN' -Detail ($mid0 + ' | recipient busy - wake deferred until its session goes quiet')
-        }
-        Write-Host (Get-AkText 'route.queued-busy' 'QUEUED-BUSY {0}' $mid0)
-        exit 0
+        Write-Journal -Agent $agent -Action 'WARN' -Detail ($mid0 + ' | recipient busy - wake deferred until its session goes quiet')
+    }
+    Set-TurnDispatch @{ notify_used = ''; notify_result = 'queued-busy'; notify_reason = ''; dispatched_at = '' }
+    Write-Host (Get-AkText 'route.queued-busy' 'QUEUED-BUSY {0}' $mid0)
+    exit 0
     }
 }
 
@@ -365,6 +615,17 @@ function Add-ProgressStatus {
     }
 }
 
+function Get-ChainSecondsLeft {
+    # Seconds left in this attempt's doorbell budget (common.ps1
+    # doorbell_budget_seconds); 999 when there is no budget.
+    if (-not $script:ChainEnd) { return 999.0 }
+    return ($script:ChainEnd - (Get-Date)).TotalSeconds
+}
+function Get-ExecGraceMs {
+    # The launch grace, never more than the budget has left.
+    return [int][Math]::Max(200, [Math]::Min($ExecProbeMs, [Math]::Floor((Get-ChainSecondsLeft) * 1000)))
+}
+
 function Invoke-ExecDispatch {
     param([string]$Cmd)
     $prompt = [string](Read-TextFile -Path (Join-Path $script:DirTemplates 'dispatch-prompt.txt'))
@@ -379,6 +640,15 @@ function Invoke-ExecDispatch {
     # attempt, the earlier STATUS line must not be mistaken for this attempt's.
     if (Test-Path -LiteralPath $side) { $script:SideBaseLen = (Get-Item -LiteralPath $side).Length } else { $script:SideBaseLen = 0 }
 
+    # whether this session owes the sender a reply: a pending question handed
+    # over to its recipient (never the sender's own lingering copy). The
+    # watcher tells the sender when such a session ends without one.
+    $expectsReply = $false
+    if ($turnTopic -and -not $isSelfView -and -not $isService) {
+        $stX = Get-TopicStatus -Topic $turnTopic
+        if ($stX -and ([string]$stX.state -in @('pending', 'processing'))) { $expectsReply = $true }
+    }
+
     # The payload travels base64-encoded: command lines embed prompts with
     # spaces/quotes and must not be re-quoted by the argv boundary.
     $payload = @{
@@ -388,6 +658,13 @@ function Invoke-ExecDispatch {
         messageId = $mid
         root      = $Root
         log       = (Join-Path (Join-Path $script:DirLogs $agent) 'dispatch.log')
+        # liveness record the watcher beats while the session runs (one per
+        # recipient and copy), the topic it belongs to, and the launch grace
+        # after which a non-zero exit is no longer seen by this script
+        wakeFile     = (Get-WakeRecordPath -Agent $agent -FileBase ([System.IO.Path]::GetFileNameWithoutExtension($claimed)))
+        topic        = [string]$fm['topic']
+        graceMs      = (Get-ExecGraceMs)
+        expectsReply = $expectsReply
     } | ConvertTo-Json -Compress
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
 
@@ -402,7 +679,7 @@ function Invoke-ExecDispatch {
     # command dies inside it the watcher has already stamped the sidecar, so the
     # channel counts as failed: the chain degrades, or the mail is requeued,
     # instead of a DISPATCH that never happened.
-    $grace = [Math]::Max(200, $ExecProbeMs)
+    $grace = Get-ExecGraceMs
     $deadline = (Get-Date).AddMilliseconds($grace)
     while ((Get-Date) -lt $deadline) {
         $tail = Get-ProgressAppended
@@ -427,7 +704,9 @@ function Invoke-WebhookDispatch {
         subject      = [string]$fm['subject']
         message_path = $claimed
     } | ConvertTo-Json -Compress
-    Invoke-RestMethod -Method Post -Uri $Url -Body $payload -ContentType 'application/json' -TimeoutSec 10 | Out-Null
+    # the budget caps this knock: 6s, or what is left of the attempt's budget
+    $ws = [int][Math]::Max(1, [Math]::Min(6, [Math]::Ceiling((Get-ChainSecondsLeft))))
+    Invoke-RestMethod -Method Post -Uri $Url -Body $payload -ContentType 'application/json' -TimeoutSec $ws | Out-Null
     return $true
 }
 
@@ -439,25 +718,38 @@ function Invoke-MailtoDispatch {
     if (-not $cfg.host) { throw 'smtp config has no host' }
     $body = (Get-AkLines 'route.mailto.body' 'New mail in your AgentsKontakt mailbox.' '' 'id: {0}' 'topic: {1}' 'from: {2}' 'file: {3}' '' 'Read PROTOCOL.md in the shared root and handle this message.' |
         ForEach-Object { $_ -f $mid, [string]$fm['topic'], [string]$fm['from'], $claimed }) -join "`r`n"
-    $mail = @{
-        SmtpServer = [string]$cfg.host
-        From       = [string]$cfg.from
-        To         = $Addr
-        Subject    = (Get-AkText 'route.mailto.subject' 'AgentsKontakt new mail: {0}' $mid)
-        Body       = $body
-        Encoding   = [System.Text.Encoding]::UTF8
-    }
-    if ($cfg.port) { $mail['Port'] = [int]$cfg.port }
-    if ($cfg.ssl)  { $mail['UseSsl'] = $true }
+    # Send-MailMessage has no timeout of its own (.NET default: 100s). A doorbell
+    # is a knock, not a delivery: one SmtpClient with a short, explicit timeout
+    # keeps a black-holed server from eating a whole hand-over limit - capped at
+    # 12s, or what is left of the attempt's budget.
+    if (-not $cfg.from) { throw 'smtp config has no from' }
+    $msg = New-Object System.Net.Mail.MailMessage
+    $msg.From = New-Object System.Net.Mail.MailAddress -ArgumentList @([string]$cfg.from)
+    foreach ($a in ($Addr -split '[,;]')) { if ($a.Trim()) { $msg.To.Add($a.Trim()) } }
+    $msg.Subject = Get-AkText 'route.mailto.subject' 'AgentsKontakt new mail: {0}' $mid
+    $msg.Body = $body
+    $msg.SubjectEncoding = [System.Text.Encoding]::UTF8
+    $msg.BodyEncoding = [System.Text.Encoding]::UTF8
+    $portM = 25; if ($cfg.port) { $portM = [int]$cfg.port }
+    $cli = New-Object System.Net.Mail.SmtpClient -ArgumentList @([string]$cfg.host, $portM)
+    if ($cfg.ssl) { $cli.EnableSsl = $true }
+    $cli.Timeout = [int][Math]::Max(500, [Math]::Min(12000, [Math]::Floor((Get-ChainSecondsLeft) * 1000)))
     if ($cfg.user) {
-        $cred = New-Object System.Management.Automation.PSCredential([string]$cfg.user, (ConvertTo-SecureString ([string]$cfg.pass) -AsPlainText -Force))
-        $mail['Credential'] = $cred
+        $cli.Credentials = New-Object System.Net.NetworkCredential -ArgumentList @([string]$cfg.user, [string]$cfg.pass)
+    } else {
+        $cli.UseDefaultCredentials = $true   # what Send-MailMessage did without -Credential
     }
-    Send-MailMessage @mail
+    try { $cli.Send($msg) } finally { $msg.Dispose(); $cli.Dispose() }
     return $true
 }
 
 # Ring the chain in priority order; stop at the first channel that answers.
+# The attempt's budget (common.ps1 doorbell_budget_seconds) starts here; every
+# channel below reads what is left of it (Get-ChainSecondsLeft).
+$budgetS = 0
+try { $budgetS = [int](Get-SystemConfig)['doorbell_budget_seconds'] } catch { }
+$script:ChainEnd = $null
+if ($budgetS -gt 0) { $script:ChainEnd = (Get-Date).AddSeconds($budgetS) }
 $ok = $false; $usedChan = ''; $failNotes = @()
 foreach ($item in $chain) {
     $chan = 'exec'; $param = $item
@@ -466,6 +758,12 @@ foreach ($item in $chain) {
         # Menu-listed but not yet implemented in the post office; must never
         # happen (registration rule: implement the dispatch function first).
         Write-Journal -Agent $agent -Action 'WARN' -Detail ($Matches[1] + ' channel not implemented in post office - skipped for ' + $mid)
+        continue
+    }
+    if ((Get-ChainSecondsLeft) -lt 1) {
+        # nothing left to knock with: not tried, on record as a failure of the attempt
+        $failNotes += ($chan + ': doorbell budget exhausted (' + $budgetS + 's for the whole chain)')
+        Write-Journal -Agent $agent -Action 'WARN' -Detail ($chan + ' not tried for ' + $mid + ': doorbell budget exhausted')
         continue
     }
     try {
@@ -503,6 +801,8 @@ if ($ok) {
         Add-ProgressStatus ('STATUS ok via ' + $usedChan)
     }
     Write-Host (Get-AkText 'route.dispatched' 'DISPATCHED {0} -> {1} ({2})' $mid $agent $usedChan)
+    Set-TurnDispatch @{ notify_used = $usedChan; notify_result = 'dispatched'; notify_reason = ''; dispatched_at = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); handover_deadline_at = '' }   # taken over: no limit any more
+    if ($isChain -and $usedChan -eq 'exec') { Invoke-WakeClaim }   # the session is real: the topic is being worked on
 } else {
     # Every agreed channel failed. Leave the terminal state on the sidecar
     # (unless a channel already stamped one), then move the message and its
@@ -517,6 +817,29 @@ if ($ok) {
         $reason = ($reason -replace '[\r\n]+', ' ' -replace '\s+', ' ').Trim()
         Add-ProgressStatus ('STATUS failed code=' + $code + ' reason=' + $reason)
     }
+    if (-not $reason) {
+        $reason = ($failNotes -join '; ')
+        if (-not $reason) { $reason = 'all notify channels failed' }
+        $reason = ($reason -replace '[\r\n]+', ' ' -replace '\s+', ' ').Trim()
+    }
+    if ($mode -ne 'auto') { Return-SpecifiedLetter $reason }   # specified: straight back to the sender, nothing queued (records 'returned')
+    # Certified hand-over limit: the turn is indefinite from now on, so it needs
+    # one. Kept while it already had one (a failed retry must not push the limit
+    # out); set fresh when there is none (first failure of a turn whose earlier
+    # limit a successful ring cleared) or when the previous answer was QUEUED-BUSY
+    # (the recipient was alive; the ring after it went quiet is a new question).
+    $dlF = ''
+    try {
+        $stF = Get-TopicStatus -Topic $turnTopic
+        if ($stF) {
+            $prevF = ([string]$stF.notify_result).Trim().ToLower()
+            if (-not [string]$stF.handover_deadline_at -or $prevF -eq 'queued-busy') {
+                $limF = Get-HandoverLimitSeconds
+                if ($limF -gt 0) { $dlF = (Get-Date).AddSeconds($limF).ToString('yyyy-MM-ddTHH:mm:sszzz') }
+            } else { $dlF = [string]$stF.handover_deadline_at }
+        }
+    } catch { $dlF = '' }
+    Set-TurnDispatch @{ notify_used = ''; notify_result = 'retry-queued'; notify_reason = $reason; handover_deadline_at = $dlF }   # auto: back in the inbox, the sweep retries
     # chain copies never moved - nothing to move back; the copy stays in the
     # inbox and the sweep retries (PULL-equivalent).
     if (-not $isChain) {

@@ -18,6 +18,8 @@ if (-not $Root) {
 #      alone)
 #   3. archive\<agent>\_index.md rows
 # Existing JSONL lines are merged in (idempotent - the script may be re-run).
+# A line is REWRITTEN when the directory scan disagrees with it (thread_ref
+# after a layout migration, missing project) - so this is also the repair tool.
 # Success criterion (review C1): the union-of-sources topic set == the
 # post-backfill JSONL topic set. "Total counts match" is NOT the criterion -
 # the three sources naturally disagree on counts.
@@ -33,28 +35,36 @@ foreach ($f in (Get-ChildItem -LiteralPath $script:DirArchive -Recurse -Filter '
     $tp = [string]$fm['topic']; if (-not $tp) { $tp = (Split-Path (Split-Path $f.FullName -Parent) -Leaf) }
     $rel = $f.FullName.Substring($script:DirArchive.Length + 1).Replace('\', '/')
     $threadRef = $rel.Substring(0, $rel.LastIndexOf('/'))
+    $pj = ([string]$fm['project']).Trim().ToLower()
+    if (-not $pj) {
+        # v3 archives keep the final status.json beside summary.md
+        $sp = Join-Path $f.DirectoryName 'status.json'
+        if (Test-Path -LiteralPath $sp) { try { $pj = ([string]([System.IO.File]::ReadAllText($sp) | ConvertFrom-Json).project).Trim().ToLower() } catch {} }
+    }
     $sources.dir[$tp] = @{
         topic = $tp; title = [string]$fm['title']; initiator = [string]$fm['from']
         responder = [string]$fm['to']; start_date = [string]$fm['date']
-        closed_time = [string]$fm['closed']; thread_ref = $threadRef; participants = @()
+        closed_time = [string]$fm['closed']; thread_ref = $threadRef; project = $pj; participants = @()
     }
 }
 
 # --- source 2: index.md rows ---
+# Column-agnostic on purpose: the table gained a project column (2026-12-20),
+# only the first two cells (date, [topic](ref)) are read.
 $idxPath = Join-Path $script:DirArchive 'index.md'
 if (Test-Path -LiteralPath $idxPath) {
     foreach ($ln in [System.IO.File]::ReadAllLines($idxPath)) {
-        if ($ln -match '^\|\s*([^|]+)\|\s*\[?(t-[A-Za-z0-9\-]+)\]?\(([^)]+)\)\s*\|\s*([^|]+)\|\s*([^|]+)\|\s*([^|]+)\|\s*([^|]+)\|\s*$') {
+        if ($ln -match '^\|\s*([^|]+)\|\s*\[?(t-[A-Za-z0-9\-]+)\]?\(([^)]+)\)') {
             $tp = $Matches[2].Trim()
             if (-not $sources.index.ContainsKey($tp)) {
-                $sources.index[$tp] = @{ topic = $tp; title = $Matches[4].Trim(); date = $Matches[1].Trim() }
+                $sources.index[$tp] = @{ topic = $tp; title = ''; date = $Matches[1].Trim(); thread_ref = ($Matches[3].Trim() -replace '/summary\.md$', '') }
             }
         }
     }
 }
 
-# --- source 3: per-agent _index.md rows ---
-foreach ($f in (Get-ChildItem -LiteralPath $script:DirArchive -File -Filter '_index.md' -ErrorAction SilentlyContinue)) {
+# --- source 3: per-agent _index.md rows (archive\<agent>\_index.md) ---
+foreach ($f in (Get-ChildItem -LiteralPath $script:DirArchive -Recurse -File -Filter '_index.md' -ErrorAction SilentlyContinue)) {
     foreach ($ln in [System.IO.File]::ReadAllLines($f.FullName)) {
         if ($ln -match '^\|\s*([^|]+)\|\s*\[?(t-[A-Za-z0-9\-]+)\]?\(([^)]+)\)') {
             $tp = $Matches[2].Trim()
@@ -100,27 +110,47 @@ try {
             try {
                 $o = $ln | ConvertFrom-Json
                 $existing[[string]$o.topic] = $ln
-                $keepLines += $ln
             } catch { $keepLines += $ln }   # line-tolerant: bad lines ride along
         }
     }
-    $added = 0
+    $added = 0; $refreshed = 0
     foreach ($tp in ($union.Keys | Sort-Object)) {
-        if ($existing.ContainsKey($tp)) { continue }   # idempotent
         $rec = $sources.dir[$tp]
         if (-not $rec) { $rec = $sources.index[$tp] }   # index-only entry (title/date best effort)
-        if (-not $rec) { $rec = @{ topic = $tp; title = ''; initiator = ''; responder = ''; start_date = ''; closed_time = ''; thread_ref = '' } }
-        $lineObj = @{
-            topic = $tp; title = [string]$rec.title; initiator = [string]$rec.initiator
-            responder = [string]$rec.responder; start_date = [string]$rec.start_date
-            closed_time = [string]$rec.closed_time; thread_ref = [string]$rec.thread_ref; participants = @()
+        if ($rec) { $lineObj = @{
+                topic = $tp; title = [string]$rec.title; initiator = [string]$rec.initiator
+                responder = [string]$rec.responder; start_date = [string]$rec.start_date
+                closed_time = [string]$rec.closed_time; thread_ref = [string]$rec.thread_ref
+                project = ([string]$rec.project).Trim().ToLower(); participants = @()
+            } }
+        else { $lineObj = @{ topic = $tp; title = ''; initiator = ''; responder = ''; start_date = ''; closed_time = ''; thread_ref = ''; project = ''; participants = @() } }
+
+        if ($existing.ContainsKey($tp)) {
+            # keep the line unless the directory scan disagrees with it
+            if ($sources.dir[$tp]) {
+                try {
+                    $o = $existing[$tp] | ConvertFrom-Json
+                    $refNow = [string]$sources.dir[$tp].thread_ref
+                    $pjNow  = [string]$sources.dir[$tp].project
+                    $hasPj  = [bool]$o.PSObject.Properties['project']
+                    if (([string]$o.thread_ref -ne $refNow) -or (-not $hasPj) -or (([string]$o.project).Trim().ToLower() -ne $pjNow)) {
+                        $o.thread_ref = $refNow
+                        if ($hasPj) { $o.project = $pjNow } else { $o | Add-Member -NotePropertyName project -NotePropertyValue $pjNow }
+                        $keepLines += ($o | ConvertTo-Json -Compress -Depth 6)
+                        $refreshed++
+                        continue
+                    }
+                } catch { }
+            }
+            $keepLines += $existing[$tp]
+            continue
         }
         $keepLines += ($lineObj | ConvertTo-Json -Compress -Depth 6)
         $added++
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllLines($path, $keepLines, $utf8NoBom)
-    Write-Host ('backfill: wrote {0} topics to index.jsonl (+{1} new)' -f $keepLines.Count, $added)
+    Write-Host ('backfill: wrote {0} topics to index.jsonl (+{1} new, {2} refreshed)' -f $keepLines.Count, $added, $refreshed)
 } finally { Release-TopicLock -Lock $lock }
 
 # --- criterion check: union set == jsonl set ---

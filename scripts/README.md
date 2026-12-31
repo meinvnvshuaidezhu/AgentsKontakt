@@ -16,12 +16,14 @@ scripts\
 │   <agent>-wake.ps1  <agent>-mirror.py
 ├─ ops\                       # 机器相关、人工调用
 │   install.ps1  uninstall.ps1  autostart.ps1  defender-exclusion.ps1
-│   migrate-archive.ps1  migrate-utf8bom.ps1  backfill-archive-index.ps1
+│   migrate-archive.ps1  migrate-archive-project.ps1  migrate-utf8bom.ps1  backfill-archive-index.ps1
+│   sync-skills.ps1   # 把数据根的 mailbox SKILL 推送到本机所有已部署副本（install.ps1 末尾自动跑；不带参数只报告）
 │   build-exe.ps1  build-package.ps1  make-icon.ps1  extract-webview2.ps1
 └─ tests\                     # 只在沙箱跑
     run-tests.ps1  test-request.py  test-stub.ps1  test-route-exec.ps1
     test-deadletter.ps1  test-wrapper-integrity.ps1   # 静态源码体检（控制字节 + Join-Path 目标解析），防转义层吃反斜杠复发
-    test-v3-orphan.ps1  test-v3-selftest.ps1
+    test-sync-skills.ps1   # SKILL 推送：预览 / 推送 / 认领指针 / 跳过他根 / 占用不强行 / 无锚点拒跑
+    test-v3-orphan.ps1  test-v3-selftest.ps1  test-notify-project.ps1   # 后者：信封 notify / project + mail-status 话题视图 + 归档迁移 + exec 叫醒可见性（叫醒即认领 / wake 记录 / 不重复叫醒 / WAKE-NOREPLY·FAILED / 结束即释放）
 ```
 
 ## 根层两类文件

@@ -317,7 +317,12 @@ function Invoke-Sweep {
                 $n = [System.IO.Path]::GetFileName($p)
                 if ($n -like '*.tmp' -or $n -like '*.part') { continue }
                 if ($zone[1] -eq 'route') {
-                    if ($n -like 'sys-*' -or $busy) { continue }
+                    if ($n -like 'sys-*') { continue }
+                # Busy recipients: route would only come back QUEUED-BUSY. Except
+                # a copy whose certified hand-over limit is due: the verdict
+                # (QUEUED-BUSY on record, or the limit return) must be passed
+                # now, not at the next quiet sweep.
+                if ($busy -and -not (Test-HandoverLimitDue -Path $p)) { continue }
                     # PULL recipients: route.ps1 has nothing to do for them
                     # beyond the once-per-letter WARN flag - the letter waits
                     # for the agent's own mail-check by contract. Re-spawning
@@ -380,6 +385,8 @@ Write-SystemLog ('watch running on ' + $script:DirMailboxes)
 $deadline = $null
 if ($MaxSeconds -gt 0) { $deadline = (Get-Date).AddSeconds($MaxSeconds) }
 $lastSweep = Get-Date
+$lastDlSweep = [datetime]::MinValue
+$lastDlCheck = [datetime]::MinValue
 $lastBeat = Get-Date
 $lastDash = Get-Date
 $lastAudit = (Get-Date).AddMinutes(-1 * [Math]::Max($AuditNotifyMin, 1))   # first round right away (off if audit_notify_minutes=0)
@@ -472,8 +479,13 @@ try {
                     foreach ($p in [System.IO.Directory]::GetFiles($inb, '*.md')) {
                         $fn = [System.IO.Path]::GetFileName($p)
                         if ($fn -like 'sys-*' -or $fn -like '*.tmp' -or $fn -like '*.part') { continue }
+                        # a copy whose session the post office started itself (exec
+                        # wake) is being handled: ringing again would run two
+                        # sessions on one letter
+                        if (Test-WakeRunning -Agent $ag -FileBase ([System.IO.Path]::GetFileNameWithoutExtension($fn))) { continue }
                         $cnt++
                     }
+                    if ($cnt -eq 0) { continue }
                     Write-Journal -Agent $ag -Action 'POLL' -Detail ('new mail: count=' + $cnt)
                     $cmd = [string]$script:DoorbellHooks[$ag]
                     $cmd = $cmd.Replace('{count}', [string]$cnt).Replace('{agent}', $ag).Replace('{root}', $script:Root)
@@ -485,6 +497,22 @@ try {
         }
         # Adaptive reconciliation cadence: fast while activity is flowing,
         # slow when the office has been quiet since the last sweep.
+        # Certified hand-over limits are a second clock: when a turn is inside
+        # the wake lead, sweep right now (the loop turns every 3s; the scan is
+        # mtime-cached and runs at most every 5s). A turn the sweep cannot
+        # settle (copy gone) would re-trigger every turn, so extra sweeps are
+        # at least a minute apart.
+        $dlDue = $false
+        if (((Get-Date) - $lastDlCheck).TotalSeconds -ge 5) {
+            $lastDlCheck = Get-Date
+            try { $dlDue = Test-HandoverDue } catch { $dlDue = $false }
+        }
+        if ($dlDue -and ((Get-Date) - $lastDlSweep).TotalSeconds -ge 60) {
+            $dlDue = $false
+            try { Invoke-Sweep } catch { Write-SystemLog ('sweep (hand-over limit) error :: ' + $_.Exception.Message) }
+            $lastSweep = Get-Date; $lastDlSweep = Get-Date
+            $script:SawEvent = $false
+        }
         $sweepEvery = if ($script:SawEvent) { $SweepSeconds } else { $IdleSeconds }
         if (((Get-Date) - $lastSweep).TotalSeconds -ge $sweepEvery) {
             try { Invoke-Sweep } catch { Write-SystemLog ('sweep error :: ' + $_.Exception.Message) }

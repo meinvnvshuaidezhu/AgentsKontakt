@@ -3,6 +3,7 @@
   [string]$With,       # counterpart, used together with -Agent (their pairwise history)
   [string]$From,       # topic initiator
   [string]$To,         # first recipient
+  [string]$Project,    # project id (lower-case); _none = topics opened without one
   [string]$Model,      # substring match against initiator/recipient model
   [string]$Date,       # yyyy-MM-dd (topic initiation date)
   [string]$Month,      # yyyy-MM
@@ -26,7 +27,7 @@ if (-not $Root) {
 
 if (-not (Test-Path -LiteralPath $script:DirArchive)) { Write-Host (Get-AkText 'aq.no-archive' 'no archive yet'); exit 0 }
 
-$haveFilter = @($Agent, $With, $From, $To, $Model, $Date, $Month, $Year, $Topic, $Keyword | Where-Object { $_ })
+$haveFilter = @($Agent, $With, $From, $To, $Project, $Model, $Date, $Month, $Year, $Topic, $Keyword | Where-Object { $_ })
 if (-not $haveFilter) {
     Write-Host (Get-AkText 'aq.usage1' 'Usage: archive-query.ps1 [-Agent name] [-With name] [-From name] [-To name] [-Model id]')
     Write-Host (Get-AkText 'aq.usage2' '                       [-Date yyyy-MM-dd] [-Month yyyy-MM] [-Year yyyy] [-Topic t-...] [-Keyword text] [-Message]')
@@ -57,6 +58,10 @@ if ($useJsonl) {
         if ($ok -and $Topic -and $tp -ne $Topic) { $ok = $false }
         if ($ok -and $From -and $fr -ne $From) { $ok = $false }
         if ($ok -and $To -and $to -ne $To) { $ok = $false }
+        if ($ok -and $Project) {
+            $pj = ([string]$r.project).Trim().ToLower()
+            if ($Project -eq '_none') { if ($pj) { $ok = $false } } elseif ($pj -ne $Project.ToLower()) { $ok = $false }
+        }
         if ($ok -and $Agent) {
             $involves = (($fr -eq $Agent) -or ($to -eq $Agent))
             if ($With) { if (-not ($involves -and (($fr -eq $With) -or ($to -eq $With)))) { $ok = $false } }
@@ -66,8 +71,9 @@ if ($useJsonl) {
         if ($ok -and $Month -and (-not $dt.StartsWith($Month))) { $ok = $false }
         if ($ok -and $Year -and (-not $dt.StartsWith($Year))) { $ok = $false }
         if ($ok) {
-            Write-Host (Get-AkText 'aq.hit' '{0} | {1} | {2} -> {3} | closed {4}' $tp $ti $fr $to [string]$r.closed_time)
-            Write-Host ('  chain: ' + (Join-Path $script:DirArchive ($ref -replace '/', '')))
+            $pjOut = if ([string]$r.project) { [string]$r.project } else { '_none' }
+            Write-Host (Get-AkText 'aq.hit' '{0} | {1} | {2} -> {3} | project: {5} | closed {4}' $tp $ti $fr $to ([string]$r.closed_time) $pjOut)
+            Write-Host ('  chain: ' + (Join-Path $script:DirArchive ($ref -replace '/', '\')))
         }
     }
     exit 0
@@ -84,6 +90,15 @@ foreach ($f in (Get-ChildItem -LiteralPath $script:DirArchive -Recurse -Filter '
     if ($ok -and $Topic -and $tp -ne $Topic) { $ok = $false }
     if ($ok -and $From -and $fr -ne $From) { $ok = $false }
     if ($ok -and $To -and $to -ne $To) { $ok = $false }
+    if ($ok -and $Project) {
+        # v3 archives keep the final status.json beside summary.md
+        $pj = ([string]$fm['project']).Trim().ToLower()
+        if (-not $pj) {
+            $sp = Join-Path $f.DirectoryName 'status.json'
+            if (Test-Path -LiteralPath $sp) { try { $pj = ([string]([System.IO.File]::ReadAllText($sp) | ConvertFrom-Json).project).Trim().ToLower() } catch {} }
+        }
+        if ($Project -eq '_none') { if ($pj) { $ok = $false } } elseif ($pj -ne $Project.ToLower()) { $ok = $false }
+    }
     if ($ok -and $Agent) {
         $involves = (($fr -eq $Agent) -or ($to -eq $Agent))
         if ($With) { if (-not ($involves -and (($fr -eq $With) -or ($to -eq $With)))) { $ok = $false } }

@@ -243,11 +243,24 @@ foreach ($d in (Get-ChildItem -LiteralPath $script:DirMailboxes -Directory -Erro
     }
 }
 
-# Prune old routed-flags (they only exist to keep WARN-once semantics)
+# Prune old routed-flags (they only exist to keep WARN-once semantics) and
+# chain-dispatch locks (one per chain arrival since 2026-12-20; a lock only
+# matters for the 15s after its router took it).
 if (Test-Path -LiteralPath $script:DirRouted) {
-    foreach ($p in [System.IO.Directory]::GetFiles($script:DirRouted, '*.flag')) {
-        $f = New-Object System.IO.FileInfo($p)
-        if ($f.Exists -and $f.LastWriteTime -lt $now.AddDays(-7)) { Remove-Item -LiteralPath $f.FullName -Force }
+    foreach ($pat in @('*.flag', '*.chainlock')) {
+        $cut = if ($pat -eq '*.flag') { $now.AddDays(-7) } else { $now.AddDays(-1) }
+        foreach ($p in [System.IO.Directory]::GetFiles($script:DirRouted, $pat)) {
+            $f = New-Object System.IO.FileInfo($p)
+            if ($f.Exists -and $f.LastWriteTime -lt $cut) { Remove-Item -LiteralPath $f.FullName -Force }
+        }
+    }
+    # wake records (post\wakes\<agent>\<copy>.wake.json): only the live one
+    # matters; the pattern also covers a .tmp / .bak left by an interrupted write
+    if (Test-Path -LiteralPath $script:DirWakes) {
+        foreach ($p in [System.IO.Directory]::GetFiles($script:DirWakes, '*.wake.json*', [System.IO.SearchOption]::AllDirectories)) {
+            $f = New-Object System.IO.FileInfo($p)
+            if ($f.Exists -and $f.LastWriteTime -lt $now.AddDays(-7)) { Remove-Item -LiteralPath $f.FullName -Force }
+        }
     }
 }
 
@@ -319,14 +332,25 @@ if (Test-Path -LiteralPath $threadsRoot) {
             try { $delivered = [datetime]::Parse([string]$st.delivered_at) } catch {}
             if ($delivered) {
                 $ageMin = ($now - $delivered).TotalMinutes
-                if ($ageMin -ge 5 -and -not $st.pickup_nudged) {
+                # Pending again because a woken session ended without replying
+                # (the post office released its claim): that letter was rung and
+                # worked on, so "has not claimed it" would be the wrong story -
+                # the sender already holds a WAKE-NOREPLY / WAKE-FAILED notice.
+                $dropped = ([string]$st.state_updated_by -eq 'postoffice-watch')
+                # a certified hand-over limit still running speaks for itself
+                # (mail-status shows it): no "still pending" note for a turn
+                # the post office will verdict at the limit anyway
+                $limitPending = $false
+                try { $liW = Get-HandoverLimitInfo -St $st -Now $now; $limitPending = ($liW.Indefinite -and $liW.Left -gt 0) } catch { $limitPending = $false }
+                if ($ageMin -ge 5 -and -not $st.pickup_nudged -and -not $dropped -and -not $limitPending) {
                     $body = 'Topic ' + $t + ' is still pending after ' + [int]$ageMin + ' minutes (' + $to + ' has not claimed it). Informational note only - the copy waits in their inbox.'
                     $null = Write-SystemMail -To $from -Topic $t -Subject ('PENDING ' + $t) -Body $body
                     $null = Set-TopicStatus -Topic $t -Fields @{ pickup_nudged = $nowStamp }
                     Write-SystemLog ('v3: pending pickup nudge sent: ' + $t)
                 }
                 if ($ageMin -ge $pendStall -and -not $st.redirect_nudged) {
-                    $body = 'Topic ' + $t + ' has been pending for ' + [int]$ageMin + ' minutes and ' + $to + ' has not claimed it. Options: close the topic, or redirect it: send.ps1 -Redirect -Topic ' + $t + ' -RedirectTo <agent>'
+                    $why = if ($dropped) { ' was woken but no session of it replied' } else { ' has not claimed it' }
+                    $body = 'Topic ' + $t + ' has been pending for ' + [int]$ageMin + ' minutes and ' + $to + $why + '. Options: close the topic, or redirect it: send.ps1 -Redirect -Topic ' + $t + ' -RedirectTo <agent>'
                     $null = Write-SystemMail -To $from -Topic $t -Subject ('PENDING-STALL ' + $t) -Body $body
                     $null = Set-TopicStatus -Topic $t -Fields @{ redirect_nudged = $nowStamp }
                     Write-Journal -Agent 'postmaster' -Action 'STATE' -Detail ($t + ' pending-stall nudge (' + [int]$ageMin + 'min)')
@@ -346,6 +370,16 @@ if (Test-Path -LiteralPath $threadsRoot) {
                         if ($fi.LastWriteTime -gt $now.AddMinutes(-$StaleMinutes)) { $hbFresh = $true; break }
                     }
                 }
+            }
+            if (-not $hbFresh -and (Test-WakeRunning -Agent $to -FileBase ($t + '.chain'))) {
+                # A session the post office started for this topic is still running: alive
+                # whatever it is doing (a long tool call writes no heartbeat) - but not
+                # forever: past wake_silent_minutes a silent process counts as dead.
+                $wrec = Get-WakeRecord -Agent $to -FileBase ($t + '.chain')
+                $wStart = [datetime]::MinValue
+                $null = [datetime]::TryParse(([string]$wrec.started_at).Trim(), [System.Globalization.CultureInfo]::InvariantCulture,
+                                              [System.Globalization.DateTimeStyles]::None, [ref]$wStart)
+                if ($wStart -ne [datetime]::MinValue -and (($now - $wStart).TotalMinutes -lt [int]$cfg['wake_silent_minutes'])) { $hbFresh = $true }
             }
             if (-not $hbFresh) {
                 $null = Set-TopicStatus -Topic $t -Fields @{ state = 'pending'; state_updated_by = 'postmaster'; state_updated_at = $nowStamp }

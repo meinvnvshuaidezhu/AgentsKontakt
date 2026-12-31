@@ -154,7 +154,7 @@ Assert 'answer delivered, state=answered'  ($r.code -eq 0 -and $r.out -match 'DE
 Assert 'chain copy refreshed in ta inbox (contains the answer)' ((Test-Path $chainInTa) -and ((Get-Content $chainInTa -Raw) -match 'ACCEPTANCE-OK'))
 Assert 'tb left zero traces (chain copy cleared)' (-not (Test-Path $chainCopy))
 Assert 'copies trace kept (tb cleared_at set)' ([string]((Get-Content $threadStatus -Raw | ConvertFrom-Json).copies.tb.cleared_at) -ne '')
-$r = Invoke-Post -Script (Join-Path $ScriptsDir 'mail-status.ps1') -PostArgs @('-Topic', $req.topic)
+$r = Invoke-Post -Script (Join-Path $ScriptsDir 'mail-status.ps1') -PostArgs @('-Topic', $req.topic, '-SettleSeconds', '0')
 Assert 'mail-status prints the STATE line' ($r.code -eq 0 -and $r.out -match 'STATE') $r.out
 
 Write-Host 'T4 gate: spoofed from is returned with a reason'
@@ -182,9 +182,12 @@ Assert 'ARCHIVE-DENIED sys-mail in tb inbox' (@(Get-ChildItem $tbInbox -Filter '
 Write-Host 'T7 archive by initiator (v3): chain + status + summary + JSONL + lockdown'
 $r = Invoke-Post -Script (Join-Path $ScriptsDir 'close.ps1') -PostArgs @('-Topic', $req.topic, '-Agent', 'ta')
 $d = (Get-Date -Format 'yyyy'), (Get-Date -Format 'MM'), (Get-Date -Format 'dd')
-$archDir = Join-Path (Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $Sandbox 'archive') 'ta') $d[0]) $d[1]) $d[2]) $req.topic
+# layout: archive\<initiator>\<yyyy>\<MM>\<dd>\<project>\<topic>; a topic opened
+# without a project lives under _none
+$archDir = Join-Path (Join-Path (Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $Sandbox 'archive') 'ta') $d[0]) $d[1]) $d[2]) '_none') $req.topic
 Assert 'close exits 0 (CLOSED)'            ($r.code -eq 0 -and $r.out -match 'CLOSED') $r.out
 Assert 'archive topic dir created'         (Test-Path $archDir)
+Assert 'no-project topic sits under _none' ($archDir -match '\\_none\\')
 Assert 'thread chain + summary archived'   ((@(Get-ChildItem $archDir -Filter 'thread-*.md')).Count -ge 1 -and (Test-Path (Join-Path $archDir 'summary.md')))
 Assert 'status.json archived with the chain' (Test-Path (Join-Path $archDir 'status.json'))
 Assert 'threads dir emptied (no orphans)'  (-not (Test-Path $threadStatus))

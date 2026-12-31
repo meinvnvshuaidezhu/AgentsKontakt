@@ -122,6 +122,65 @@ function Return-Mail {
     }
 }
 
+function Test-RecipientNotify {
+    # Can the recipient be handed a letter the specified way (envelope notify)?
+    #   pull               - a pull fallback exists: card pull field other than
+    #                        "none ...", or a poll_hooks entry in config\system.json
+    #   exec/webhook/mailto - the card's wake chain registers that channel (a
+    #                        bare command counts as exec, same rule as route.ps1)
+    # Checked at hand-in so the sender learns immediately, not rounds later.
+    param([string]$Method, $Target)
+    if ($Method -eq 'pull') {
+        $pf = ([string]$Target.pull).Trim()
+        if ($pf -and $pf -notmatch '^none\b') { return $true }
+        try {
+            $hooks = (Get-SystemConfig)['poll_hooks']
+            if ($hooks) { foreach ($pr in $hooks.PSObject.Properties) { if ($pr.Name -eq ([string]$Target.name)) { return $true } } }
+        } catch {}
+        return $false
+    }
+    $wakeT = ([string]$Target.wake).Trim()
+    if (-not $wakeT -or $wakeT -match 'TODO') { return $false }   # PULL-only card: no wake channel at all
+    foreach ($it in (@(($wakeT -split '\|') | ForEach-Object { $_.Trim() } | Where-Object { $_ }))) {
+        if ($it -match '^(exec|webhook|mailto)\s+') { if ($Matches[1] -eq $Method) { return $true } }
+        elseif ($Method -eq 'exec' -and $it -notmatch '^(a2a|mqtt|im)(\s|$)') { return $true }
+    }
+    return $false
+}
+
+function Get-HandoverDeadlineStamp {
+    # The certified hand-over limit for this turn ('' = none). Only a recipient
+    # whose card has a doorbell gets one: the post office promises a verdict -
+    # taken over, queued-busy, or back with the sender - within the limit. A
+    # PULL-only card has no promise (the copy waits for its own task node), and
+    # a specified method either hands over at once or returns at once.
+    if ($notify -ne 'auto') { return '' }
+    $wakeD = ([string]$target.wake).Trim()
+    if (-not $wakeD -or $wakeD -match 'TODO') { return '' }
+    $lim = Get-HandoverLimitSeconds
+    if ($lim -le 0) { return '' }
+    return (Get-Date).AddSeconds($lim).ToString('yyyy-MM-ddTHH:mm:sszzz')
+}
+
+function Get-HandoverHint {
+    # One console line after DELIVERED: when the definite answer comes at the
+    # latest, so the agent can tell its user instead of guessing or polling.
+    # Only said while the hand-over is still undecided - once a doorbell
+    # answered, the copy was fetched or the recipient is busy, the answer is in.
+    param([string]$DlStamp, [string]$Peer, $StR)
+    if ($notify -ne 'auto') { return '' }
+    $wakeD = ([string]$target.wake).Trim()
+    if (-not $wakeD -or $wakeD -match 'TODO') {
+        return (Get-AkText 'send.limit-none' 'No limit: {0} is a PULL-only recipient (no doorbell on its card) - the copy waits in its inbox until its next task node picks it up; mail-status says when it is taken' $Peer)
+    }
+    if (-not $DlStamp) { return '' }   # limit switched off (handover_deadline_seconds = 0)
+    $res = ([string]$StR.notify_result).Trim().ToLower()
+    if ($res -notin $script:HandoverIndefinite) { return '' }
+    $at = ConvertFrom-AkStamp $DlStamp
+    $left = [int]($at - (Get-Date)).TotalSeconds
+    return (Get-AkText 'send.limit-hint' 'Definite answer within {0}s at the latest (by {1}): {2} has taken the letter over (session started, or fetched it itself [PICKED-UP]), is busy (queued [QUEUED-BUSY]), or it is back with you [RETURNED]) - run mail-status again then and report what it says' $left $at.ToString('HH:mm:ss') $Peer)
+}
+
 $fm = Read-FrontMatter -Path $File
 $fallbackId = [System.IO.Path]::GetFileNameWithoutExtension($File)
 
@@ -317,6 +376,36 @@ if ($rel) {
     }
 }
 
+# Gate 1d: notify - HOW the post office hands this letter to the recipient.
+# Absent or auto = unchanged behaviour (the recipient card decides: wake chain,
+# busy queue, retries). pull|exec|webhook|mailto = a SPECIFIED method: the post
+# office uses exactly that one and returns the letter when it cannot hand it
+# over that way - no other channel, no queueing, no retry.
+$notify = ([string]$fm['notify']).Trim().ToLower()
+if (-not $notify) { $notify = 'auto' }
+if ($notify -notin @('auto','pull','exec','webhook','mailto')) {
+    Return-Mail -Path $File -Reason ('bad envelope: notify must be auto, pull, exec, webhook or mailto (got: ' + $notify + ')') -Topic $topic -ToAgent $owner -MsgId $id
+    Write-Host (Get-AkText 'send.returned.notify-invalid' 'RETURNED {0} (bad envelope: invalid notify)' $id)
+    exit 0
+}
+if ($notify -ne 'auto' -and -not (Test-RecipientNotify -Method $notify -Target $target)) {
+    if ($notify -eq 'pull') { $whyN = 'recipient ' + $to + ' has no pull fallback (card pull is empty/none and no poll_hooks entry)' }
+    else { $whyN = 'recipient ' + $to + ' has no notify=' + $notify + ' channel in its card wake (wake: ' + ([string]$target.wake) + ')' }
+    Return-Mail -Path $File -Reason $whyN -Topic $topic -ToAgent $owner -MsgId $id
+    Write-Host (Get-AkText 'send.returned.notify-unavailable' 'RETURNED {0} (recipient cannot do notify={1})' $id $notify)
+    exit 0
+}
+
+# Gate 1e: project - which project the TOPIC belongs to (optional). Fixed when
+# the topic is opened; a later turn may repeat the same id but can neither
+# introduce nor change one - open a new topic for that.
+$project = ([string]$fm['project']).Trim().ToLower()
+if ($project -and -not (Test-ProjectId -Project $project)) {
+    Return-Mail -Path $File -Reason ('bad envelope: project must be 1-32 chars of a-z 0-9 - _ starting with a letter or digit (got: ' + $project + ')') -Topic $topic -ToAgent $owner -MsgId $id
+    Write-Host (Get-AkText 'send.returned.project-invalid' 'RETURNED {0} (bad envelope: invalid project)' $id)
+    exit 0
+}
+
 # Gates passed. ---- v3 state-machine integration (r4.1 §2.2/§3) ----
 $kind = [string]$fm['kind']
 if (-not $kind -or $kind -notin @('question', 'answer', 'archive-note')) {
@@ -344,6 +433,13 @@ if ($isV3) {
         }
         Return-Mail -Path $File -Reason ('v3 role mismatch: kind=' + $kind + ' expects ' + $allowed + ', got ' + $from + $roleHint) -Topic $topic -ToAgent $owner -MsgId $id
         Write-Host (Get-AkText 'send.returned.v3-role' 'RETURNED {0} (v3 role mismatch)' $id); exit 0
+    }
+    # A topic keeps the project it was opened with.
+    $stProject = ([string]$st.project).Trim().ToLower()
+    if ($project -and $project -ne $stProject) {
+        $hasP = if ($stProject) { 'this topic belongs to project ' + $stProject } else { 'this topic has no project' }
+        Return-Mail -Path $File -Reason ('v3 project mismatch: ' + $hasP + ', but the letter says ' + $project + ' (open a new topic for project ' + $project + ')') -Topic $topic -ToAgent $owner -MsgId $id
+        Write-Host (Get-AkText 'send.returned.v3-project' 'RETURNED {0} (v3 project mismatch)' $id); exit 0
     }
     $bodyText = Get-LetterBody -Path $File
     try {
@@ -374,7 +470,19 @@ if ($isV3) {
         $e = @{}; if ($copies[$from]) { foreach ($q in ($copies[$from].PSObject.Properties)) { $e[$q.Name] = $q.Value } }
         $e['cleared_at'] = $stamp; $copies[$from] = $e
     }
-    $null = Set-TopicStatus -Topic $topic -Fields @{ copies = $copies }
+    # The turn's delivery method rides in status.json: a chain copy's header is
+    # always turn 1's envelope, so route.ps1 reads the current turn from here.
+    # The hand-over starts with this write: 'delivering' stays visible until
+    # route.ps1 replaces it with the outcome (mail-status shows 投递中).
+    $turnFields = @{ copies = $copies }
+    $dlTurn = ''
+    if ($kind -ne 'archive-note') {
+        $turnFields['notify'] = $notify; $turnFields['notify_from'] = $from; $turnFields['notify_msg'] = $id
+        $turnFields['notify_used'] = ''; $turnFields['notify_result'] = 'delivering'; $turnFields['notify_reason'] = ''; $turnFields['dispatched_at'] = ''
+        $dlTurn = Get-HandoverDeadlineStamp   # certified limit; route.ps1 clears it when a doorbell answers
+        $turnFields['handover_deadline_at'] = $dlTurn
+    }
+    $null = Set-TopicStatus -Topic $topic -Fields $turnFields
     Set-MailStatus -MessagePath $master -Status 'DELIVERED' -Topic $topic -Peer $peer | Out-Null
     Write-Journal -Agent $owner -Action 'SEND' -Detail ($id + ' | v3 ' + $kind + ' | topic=' + $topic + ' | state=' + [string]$st.state)
     # A5 support (t-20261107-pdup): v3 replies must ALSO flip the requester's
@@ -409,12 +517,27 @@ if ($isV3) {
     # in place (no physical claim for .chain.md views).
     $routeOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'core\route.ps1') -File $copy -Root $Root 2>&1 | Out-String
     if ($routeOut.Trim()) { Write-Host $routeOut.Trim() }
-    $receiptBody = (Get-AkLines 'send.receipt.body' 'Delivered to {0}.' '' 'id: {1}' 'Track it: read the .status sidecar next to the master in your sent area, or run scripts\mail-status.ps1 -Id {1}' |
-        ForEach-Object { $_ -f $peer, $id }) -join "`r`n"
+    if ($LASTEXITCODE -eq 3) { exit 0 }   # route.ps1 returned a specified-method letter itself (stamped + bounced)
+    $settleS = 3
+    try { $settleS = [int](Get-SystemConfig)['status_settle_seconds'] } catch { }
+    $stR = Get-TopicStatus -Topic $topic
+    $retried = ($stR -and ([string]$stR.notify_result -eq 'retry-queued'))
+    $dlStamp = $dlTurn; if ($stR -and [string]$stR.handover_deadline_at) { $dlStamp = [string]$stR.handover_deadline_at }   # route.ps1 may have set a fresh one
+    if ($retried) {
+        $receiptBody = (Get-AkLines 'send.receipt.v3.retried' 'Delivered to {0}''s inbox, but every doorbell failed: the post office rings again on its next sweep, and {0} may fetch the copy itself.' '' 'id: {1}' 'Track it: run scripts\mail-status.ps1 -Id {1} - a query made within {2}s of delivery is held back to the {2}s mark, so it shows the settled state' |
+            ForEach-Object { $_ -f $peer, $id, $settleS }) -join "`r`n"
+    } else {
+        $receiptBody = (Get-AkLines 'send.receipt.v3.body' 'Delivered to {0}.' '' 'id: {1}' 'Track it: run scripts\mail-status.ps1 -Id {1} - a query made within {2}s of delivery is held back to the {2}s mark, so it shows the settled state' |
+            ForEach-Object { $_ -f $peer, $id, $settleS }) -join "`r`n"
+    }
     if ($script:CreatedDriftNote) { $receiptBody += "`r`n`r`n" + $script:CreatedDriftNote }   # A6
     $receipt = Write-SystemMail -To $owner -Topic $topic -Subject ('DELIVERED ' + $id) -Body $receiptBody
     Write-Journal -Agent $owner -Action 'RECEIPT' -Detail ([System.IO.Path]::GetFileName($receipt))
-    Write-Host (Get-AkText 'send.delivered' 'DELIVERED {0} -> {1}' $id $peer)
+    if ($retried) { Write-Host (Get-AkText 'send.delivered-retry' 'DELIVERED {0} -> {1} (every doorbell failed: the copy waits in {1}''s inbox for {1} to fetch it, or for the next sweep to ring again [RETRY-QUEUED])' $id $peer) }
+    else { Write-Host (Get-AkText 'send.delivered' 'DELIVERED {0} -> {1}' $id $peer) }
+    Write-Host (Get-AkText 'send.status-hint' 'Track it: scripts\mail-status.ps1 -Topic {0} (a query within {1}s of delivery is held back to the {1}s mark, so the first reading is already the settled state)' $topic $settleS)
+    $hintL = Get-HandoverHint -DlStamp $dlStamp -Peer $peer -StR $stR
+    if ($hintL) { Write-Host $hintL }
     exit 0
 }
 
@@ -422,7 +545,7 @@ if ($kind -eq 'question' -and $type -eq 'request') {
     # new v3 topic: the letter body becomes turn 1 of thread-1.md
     $bodyText = Get-LetterBody -Path $File
     try {
-        $st = New-ThreadTopic -Topic $topic -From $from -To $to -Subject $subj -Body $bodyText -Kind 'question' -MsgId $id
+        $st = New-ThreadTopic -Topic $topic -From $from -To $to -Subject $subj -Body $bodyText -Kind 'question' -MsgId $id -Project $project
     } catch {
         Return-Mail -Path $File -Reason $_.Exception.Message -Topic $topic -ToAgent $owner -MsgId $id
         Write-Host (Get-AkText 'send.returned.v3' 'RETURNED {0} ({1})' $id $_.Exception.Message); exit 0
@@ -433,18 +556,37 @@ if ($kind -eq 'question' -and $type -eq 'request') {
     Add-ManifestEntry -Topic $topic -Path $master
     $copy = Copy-ThreadChainTo -Topic $topic -InboxDir $targetInbox
     $stamp = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
+    $dlTurn = Get-HandoverDeadlineStamp   # certified limit; route.ps1 clears it when a doorbell answers
     $null = Set-TopicStatus -Topic $topic -Fields @{
         delivered_at = $stamp
         copies = @{ ($to) = @{ delivered_at = $stamp; bytes = [string]$st.chain_bytes; cleared_at = '' } }
+        notify = $notify; notify_from = $from; notify_msg = $id
+        notify_used = ''; notify_result = 'delivering'; notify_reason = ''; dispatched_at = ''   # route.ps1 writes the outcome
+        handover_deadline_at = $dlTurn
     }
     Write-Journal -Agent $owner -Action 'SEND' -Detail ($id + ' | v3 new topic | topic=' + $topic)
     $routeOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'core\route.ps1') -File $copy -Root $Root 2>&1 | Out-String
     if ($routeOut.Trim()) { Write-Host $routeOut.Trim() }
-    $receiptBody = (Get-AkLines 'send.receipt.body' 'Delivered to {0}.' '' 'id: {1}' 'Track it: read the .status sidecar next to the master in your sent area, or run scripts\mail-status.ps1 -Id {1}' |
-        ForEach-Object { $_ -f $to, $id }) -join "`r`n"
+    if ($LASTEXITCODE -eq 3) { exit 0 }   # route.ps1 returned a specified-method letter itself (stamped + bounced)
+    $settleS = 3
+    try { $settleS = [int](Get-SystemConfig)['status_settle_seconds'] } catch { }
+    $stR = Get-TopicStatus -Topic $topic
+    $retried = ($stR -and ([string]$stR.notify_result -eq 'retry-queued'))
+    $dlStamp = $dlTurn; if ($stR -and [string]$stR.handover_deadline_at) { $dlStamp = [string]$stR.handover_deadline_at }   # route.ps1 may have set a fresh one
+    if ($retried) {
+        $receiptBody = (Get-AkLines 'send.receipt.v3.retried' 'Delivered to {0}''s inbox, but every doorbell failed: the post office rings again on its next sweep, and {0} may fetch the copy itself.' '' 'id: {1}' 'Track it: run scripts\mail-status.ps1 -Id {1} - a query made within {2}s of delivery is held back to the {2}s mark, so it shows the settled state' |
+            ForEach-Object { $_ -f $to, $id, $settleS }) -join "`r`n"
+    } else {
+        $receiptBody = (Get-AkLines 'send.receipt.v3.body' 'Delivered to {0}.' '' 'id: {1}' 'Track it: run scripts\mail-status.ps1 -Id {1} - a query made within {2}s of delivery is held back to the {2}s mark, so it shows the settled state' |
+            ForEach-Object { $_ -f $to, $id, $settleS }) -join "`r`n"
+    }
     $receipt = Write-SystemMail -To $owner -Topic $topic -Subject ('DELIVERED ' + $id) -Body $receiptBody
     Write-Journal -Agent $owner -Action 'RECEIPT' -Detail ([System.IO.Path]::GetFileName($receipt))
-    Write-Host (Get-AkText 'send.delivered' 'DELIVERED {0} -> {1}' $id $to)
+    if ($retried) { Write-Host (Get-AkText 'send.delivered-retry' 'DELIVERED {0} -> {1} (every doorbell failed: the copy waits in {1}''s inbox for {1} to fetch it, or for the next sweep to ring again [RETRY-QUEUED])' $id $to) }
+    else { Write-Host (Get-AkText 'send.delivered' 'DELIVERED {0} -> {1}' $id $to) }
+    Write-Host (Get-AkText 'send.status-hint' 'Track it: scripts\mail-status.ps1 -Topic {0} (a query within {1}s of delivery is held back to the {1}s mark, so the first reading is already the settled state)' $topic $settleS)
+    $hintL = Get-HandoverHint -DlStamp $dlStamp -Peer $to -StR $stR
+    if ($hintL) { Write-Host $hintL }
     exit 0
 }
 
@@ -466,6 +608,7 @@ $null = Add-EnvelopeField -Path $copy -Key 'delivered_at' -Value ((Get-Date).ToS
 $routeOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'core\route.ps1') -File $copy -Root $Root 2>&1 | Out-String
 $routeOk = ($LASTEXITCODE -eq 0)
 if ($routeOut.Trim()) { Write-Host $routeOut.Trim() }
+if ($LASTEXITCODE -eq 3) { exit 0 }   # route.ps1 already returned a specified-method letter (stamped + bounced)
 
 if (-not $routeOk) {
     # Distinguish a BUSY recipient from a DEAD one before returning mail:

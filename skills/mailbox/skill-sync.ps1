@@ -58,6 +58,15 @@ if (-not (Test-Path -LiteralPath $anchor)) {
     exit 1
 }
 
+function Get-SkillVersion {
+    # the "<!-- version: x.y -->" line of a SKILL.md; '' when there is none
+    param([string]$p)
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return '' }
+    try { $t = [System.IO.File]::ReadAllText($p) } catch { return '' }
+    if ($t -match '<!--\s*version:\s*([0-9A-Za-z.\-]+)\s*-->') { return $Matches[1] }
+    return ''
+}
+
 if (-not (Test-Path -LiteralPath $target)) {
     Copy-Item -LiteralPath $anchor -Destination $target -Force
     Write-Host ('HEALED: deployed SKILL.md missing - copied from ' + $anchor)
@@ -67,11 +76,16 @@ if (-not (Test-Path -LiteralPath $target)) {
 $hT = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
 $hA = (Get-FileHash -LiteralPath $anchor -Algorithm SHA256).Hash
 if ($hT -eq $hA) {
-    Write-Host ('FRESH: deployed copy matches ' + $anchor)
+    $v = Get-SkillVersion $target
+    Write-Host ('FRESH: deployed copy matches ' + $anchor + $(if ($v) { ' (version ' + $v + ')' } else { '' }))
     exit 0
 }
 
+$vOld = Get-SkillVersion $target
+$vNew = Get-SkillVersion $anchor
 Copy-Item -LiteralPath $anchor -Destination $target -Force
-Write-Host ('HEALED: deployed copy was stale - synced from ' + $anchor)
+$vTxt = ''
+if ($vOld -or $vNew) { $vTxt = ' (version ' + $(if ($vOld) { $vOld } else { '(none)' }) + ' -> ' + $(if ($vNew) { $vNew } else { '(none)' }) + ')' }
+Write-Host ('HEALED: deployed copy was stale - synced from ' + $anchor + $vTxt)
 Write-Host 'NOTE: the copy already loaded into this session stays as-is; keep following the on-disk guide (skill rule 0). The fresh shell loads on the next invocation.'
 exit 0

@@ -161,7 +161,8 @@ function New-ThreadTopic {
     # (pending). Returns the status object. Caller holds no lock (single create:
     # existing status.json -> refuse, caller treats as follow-up instead).
     param([string]$Topic, [string]$From, [string]$To, [string]$Subject,
-          [string]$Body, [string]$Kind = 'question', [string]$MsgId, [string]$NotePath = '')
+          [string]$Body, [string]$Kind = 'question', [string]$MsgId, [string]$NotePath = '',
+          [string]$Project = '')
     $dir = Get-ThreadDir -Topic $Topic
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $statusPath = Get-StatusPath -Topic $Topic
@@ -175,8 +176,9 @@ function New-ThreadTopic {
           'from: ' + $From + $nl +
           'to: ' + $To + $nl +
           'seq: 1' + $nl +
-          'created: ' + $stamp + $nl +
-          '---' + $nl + $nl
+          'created: ' + $stamp + $nl
+    if ($Project) { $fm += 'project: ' + $Project + $nl }   # rides on every chain copy's header
+    $fm += '---' + $nl + $nl
     $turnLabel = switch ($Kind) {
         'answer'       { 'appended answer' }
         'archive-note' { 'appended archive note' }
@@ -192,7 +194,7 @@ function New-ThreadTopic {
         topic = $Topic; from = $From; to = $To; state = 'pending'
         last_heartbeat = $stamp; state_updated_by = 'postmaster'; state_updated_at = $stamp
         chain = @('thread-1.md'); chain_bytes = (Get-Item -LiteralPath (Join-Path $dir 'thread-1.md')).Length
-        delivered_at = ''; subject = $Subject
+        delivered_at = ''; subject = $Subject; project = $Project
         copies = @{}
     }
     Write-Journal -Agent $From -Action 'THREAD' -Detail ('new topic ' + $Topic + ' | ' + $From + '->' + $To)
@@ -436,7 +438,8 @@ function Invoke-TopicArchive {
         $fields = @{ state = 'archived'; state_updated_by = $ClosedBy; state_updated_at = $stamp; archived_at = $stamp }
         $null = Set-TopicStatus -Topic $Topic -Fields $fields
         $from = [string]$st.from
-        $destDir = Get-TopicArchiveDir -FromAgent $from -Topic $Topic -FallbackDate (Get-Date)
+        $project = ([string]$st.project).Trim().ToLower()
+        $destDir = Get-TopicArchiveDir -FromAgent $from -Topic $Topic -FallbackDate (Get-Date) -Project $project
         if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
         Unprotect-TopicDir -Path $destDir | Out-Null
         foreach ($f in (Get-ThreadChainFiles -Topic $Topic)) {
@@ -454,7 +457,9 @@ function Invoke-TopicArchive {
         if (-not (Test-Path -LiteralPath $summaryPath)) {
             $subject = [string]$st.subject; if (-not $subject) { $subject = $Topic }
             $tplDate = Get-TopicStartDate -Topic $Topic; if (-not $tplDate) { $tplDate = (Get-Date) }
-            $content = "---`r`ntopic: $Topic`r`ntitle: $subject`r`nfrom: $([string]$st.from)`r`nto: $([string]$st.to)`r`ndate: $($tplDate.ToString('yyyy-MM-dd'))`r`nclosed: $stamp`r`n---`r`n"
+            $projectLine = ''
+            if ($project) { $projectLine = "project: $project`r`n" }
+            $content = "---`r`ntopic: $Topic`r`ntitle: $subject`r`nfrom: $([string]$st.from)`r`nto: $([string]$st.to)`r`n$($projectLine)date: $($tplDate.ToString('yyyy-MM-dd'))`r`nclosed: $stamp`r`n---`r`n"
             Write-TextFile -Path $summaryPath -Content $content
         }
         Add-ManifestEntry -Topic $Topic -Path $summaryPath
@@ -464,7 +469,7 @@ function Invoke-TopicArchive {
             topic = $Topic; title = [string]$st.subject
             initiator = [string]$st.from; responder = [string]$st.to
             start_date = $(if ($d0 = Get-TopicStartDate -Topic $Topic) { $d0.ToString('yyyy-MM-dd') } else { (Get-Date).ToString('yyyy-MM-dd') })
-            closed_time = $stamp; thread_ref = $rel; participants = @()
+            closed_time = $stamp; thread_ref = $rel; participants = @(); project = $project
         }
         Update-ArchiveIndexes
         Protect-TopicDir -Path $destDir | Out-Null

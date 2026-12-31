@@ -47,6 +47,7 @@ $excludes = @(
     '^scripts/ops/(build-exe|build-package|make-icon|extract-webview2|migrate-archive)\.ps1$',
     '^scripts/tests/(?!test-stub\.ps1$|test-request\.py$)',   # carve-outs: test-stub.ps1 is testbot's runtime body (root shell forwards there); test-request.py is the acceptance initiator every fresh install needs - all agent-facing docs point at scripts\tests\test-request.py as the mandatory gate
     '^scripts/adapters/',
+    '^UPDATE\.md$',   # release note of the version being shipped: repository / dev tree only
     '^docs/打包指引\.md$',   # build/release doc: dev-tree only, not for deployed trees
     '^docs/并发唤醒需求\.md$',   # unshipped historical requirement draft: describes config keys that were never implemented; agents must not read it as a live spec
     '^docs/协议修订案-v3-状态机与中立文档\.md$',   # unshipped historical record: v3 is implemented and specified in PROTOCOL.md; shipping the draft would create a second source of truth
@@ -65,8 +66,9 @@ Copy-Item -LiteralPath $exePath -Destination (Join-Path $Stage 'app\AgentsKontak
 
 # ---- 1b. staged config must be the clean default: the dev tree's poll_hooks
 # ring the dev tree's own agents - a fresh install has no cards for
-# them (2026-11-03 purity requirement). Install-time config is copy-if-missing,
-# so the shipped file defines the fresh-install default.
+# them (2026-11-03 purity requirement). system.json is copy-if-missing at
+# install time, so the shipped file defines the fresh-install default (the
+# wording tables are the exception: install.ps1 refreshes them on every install).
 $stagedCfg = Join-Path $Stage 'config\system.json'
 if (Test-Path -LiteralPath $stagedCfg) {
     $cfg = Get-Content -LiteralPath $stagedCfg -Raw -Encoding UTF8 | ConvertFrom-Json

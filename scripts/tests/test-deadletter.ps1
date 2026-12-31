@@ -252,12 +252,16 @@ Check 'CF quiet again -> RETURNED'          ($rF2.Output -match 'RETURNED .*atte
 Check 'CF condemned copy quarantined (recoverable)' ((Test-Path -LiteralPath (Join-Path (Join-Path $Sandbox 'post\trash') ($idF + '.md'))) -and -not (Test-Path -LiteralPath $mF))
 
 # ------------------------------ case G: chain dispatch lock serializes routers
-Write-Host 'case G: chain copy dispatch lock - fresh lock skips, stale lock dispatches'
+Write-Host 'case G: chain copy dispatch lock - fresh lock skips, stale lock dispatches, a new arrival is never held back'
 New-Agent -Root $Sandbox -Name 'dl-chain' -Wake 'exec exit 0'
 $idG = 't-20261029-sbg7.chain'
 $mG = New-Message -Root $Sandbox -Agent 'dl-chain' -From 'dl-send' -Id $idG -Topic 't-20261029-sbg7'
+# The lock is arrival-keyed (2026-12-20): <copy>.<LastWriteTimeUtc ticks>.chainlock.
+# A turn rewrites the copy, so its write time tells one arrival from the next:
+# a lock only ever holds back routers of the same arrival.
+$arrivalG = (Get-Item -LiteralPath $mG).LastWriteTimeUtc.Ticks.ToString()
+$lockG = Join-Path $Sandbox ('logs\routed\' + $idG + '.' + $arrivalG + '.chainlock')
 # simulate the concurrent router: a fresh chainlock means it owns this dispatch
-$lockG = Join-Path $Sandbox ('logs\routed\' + $idG + '.chainlock')
 [System.IO.File]::WriteAllText($lockG, 'routed', (New-Object System.Text.UTF8Encoding($false)))
 $rG1 = Invoke-Route -Sandbox $Sandbox -Msg $mG -ProbeMs $ExecProbeMs
 Check 'CG1 fresh lock -> route skips silently' (($rG1.Code -eq 0) -and ($rG1.Output -notmatch 'DISPATCHED')) $rG1.Output
@@ -269,6 +273,30 @@ $rG2 = Invoke-Route -Sandbox $Sandbox -Msg $mG -ProbeMs $ExecProbeMs
 Check 'CG2 stale lock -> dispatch proceeds'    ($rG2.Output -match 'DISPATCHED') $rG2.Output
 Check 'CG2 chain letter stays in inbox'        (Test-Path -LiteralPath $mG)
 Check 'CG2 sidecar with DISPATCHED line'       ((Read-Text ([System.IO.Path]::ChangeExtension($mG, '.progress'))) -match 'DISPATCHED \(post office')
+# a new arrival (the next turn rewrote the copy) must not be held back by a
+# fresh lock that belongs to the previous arrival - neither under the old
+# arrival key nor under the bare name key (the pre-2026-12-20 scheme, which
+# cost a follow-up turn sent within 15s its doorbell until the next sweep).
+# The session CG2 woke must be over first: a running one reads as "busy".
+$wakeG = Join-Path (Join-Path $Sandbox 'post\wakes\dl-chain') ($idG + '.wake.json')
+$wakeDeadline = (Get-Date).AddSeconds(10)
+while ((Get-Date) -lt $wakeDeadline) {
+    $wakeOn = $false
+    if (Test-Path -LiteralPath $wakeG) {
+        try { $wakeOn = ([string](([System.IO.File]::ReadAllText($wakeG)) | ConvertFrom-Json).state -eq 'running') } catch { $wakeOn = $true }
+    }
+    if (-not $wakeOn) { break }
+    Start-Sleep -Milliseconds 200
+}
+[System.IO.File]::SetLastWriteTimeUtc($mG, (Get-Date).ToUniversalTime().AddSeconds(-2))
+$arrivalG3 = (Get-Item -LiteralPath $mG).LastWriteTimeUtc.Ticks.ToString()
+if ($arrivalG3 -eq $arrivalG) { throw 'test setup: the copy kept its write time - the arrival keys would collide' }
+foreach ($lk in @($lockG, (Join-Path $Sandbox ('logs\routed\' + $idG + '.chainlock')))) {
+    [System.IO.File]::WriteAllText($lk, 'routed', (New-Object System.Text.UTF8Encoding($false)))
+}
+$rG3 = Invoke-Route -Sandbox $Sandbox -Msg $mG -ProbeMs $ExecProbeMs
+Check 'CG3 new arrival dispatches under the previous arrival''s fresh lock' ($rG3.Output -match 'DISPATCHED') $rG3.Output
+Check 'CG3 the new arrival got a lock of its own' (Test-Path -LiteralPath (Join-Path $Sandbox ('logs\routed\' + $idG + '.' + $arrivalG3 + '.chainlock')))
 
 # ------------------------------------------- case E: cleanup sys-mail retention
 Write-Host 'case E: cleanup purges aged sys mail + orphan sidecars, keeps the rest'
